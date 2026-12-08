@@ -1,0 +1,181 @@
+// lib/wiki.ts — SERVER-SIDE ONLY. Free, current facts from English Wikipedia (no key needed).
+// Used to ground the AI (whose own knowledge is ~2 years old) and to read squads directly.
+
+const API = 'https://en.wikipedia.org/w/api.php?format=json&formatversion=2&redirects=1&origin=*';
+// Wikimedia asks API clients to identify themselves
+const HEADERS = { 'User-Agent': 'FutbolAI/1.0 (https://www.futbolai.org)' };
+
+async function wiki(params: string): Promise<any | null> {
+  try {
+    const res = await fetch(`${API}&${params}`, { headers: HEADERS, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+// --- wikitext cleaning -------------------------------------------------------
+
+function templateToText(inner: string): string {
+  const parts = inner.split('|').map((p) => p.trim());
+  const name = (parts[0] || '').toLowerCase();
+  if (/birth date|start date|death date/.test(name)) {
+    const nums = parts.slice(1).filter((p) => /^\d+$/.test(p));
+    return nums.slice(0, 3).join('-');
+  }
+  if (/^(nowrap|small|nobold|lang|flagicon)/.test(name)) {
+    const plain = parts.slice(1).filter((p) => !p.includes('='));
+    return plain[plain.length - 1] || '';
+  }
+  return ''; // other templates (updaters, citations, ...) carry no useful text here
+}
+
+export function cleanWikitext(v: string): string {
+  let s = v
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<ref[^>]*\/>/gi, '')
+    .replace(/<ref[\s\S]*?<\/ref>/gi, '')
+    .replace(/<br\s*\/?>/gi, ', ');
+  // resolve templates from the inside out
+  for (let i = 0; i < 6 && /\{\{/.test(s); i++) {
+    s = s.replace(/\{\{([^{}]*)\}\}/g, (_, inner) => templateToText(inner));
+  }
+  s = s
+    .replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1') // [[target|label]] -> label
+    .replace(/'''?/g, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s;
+}
+
+// Split on '|' that are not inside nested {{templates}} or [[links]]
+function splitTopLevel(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const two = text.slice(i, i + 2);
+    if (two === '{{' || two === '[[') { depth++; cur += two; i++; continue; }
+    if ((two === '}}' || two === ']]') && depth > 0) { depth--; cur += two; i++; continue; }
+    if (text[i] === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += text[i];
+  }
+  parts.push(cur);
+  return parts;
+}
+
+// Pull "key = value" pairs out of the first {{Infobox ...}} block
+function infobox(wikitext: string): Array<[string, string]> {
+  const start = wikitext.search(/\{\{\s*Infobox/i);
+  if (start < 0) return [];
+  let depth = 0;
+  let end = start;
+  for (let i = start; i < wikitext.length - 1; i++) {
+    if (wikitext[i] === '{' && wikitext[i + 1] === '{') { depth++; i++; }
+    else if (wikitext[i] === '}' && wikitext[i + 1] === '}') { depth--; i++; if (depth === 0) { end = i; break; } }
+  }
+  const block = wikitext.slice(start + 2, end - 1);
+  const skip = /image|caption|logo|badge|kit|pattern|leftarm|rightarm|body|shorts|socks|alt|upright|website|signature|module|medaltemplates|pixels|size|map|fullname|name_?local|nickname|other_?names|abbr|height|update|youth|^elo/i;
+  const out: Array<[string, string]> = [];
+  for (const line of splitTopLevel(block).slice(1)) {
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!key || skip.test(key)) continue;
+    const val = cleanWikitext(line.slice(eq + 1)).slice(0, 220);
+    if (val) out.push([key, val]);
+  }
+  return out;
+}
+
+// --- page lookup -------------------------------------------------------------
+
+async function resolveTitle(title: string, fallbackSearch: string): Promise<string | null> {
+  const page = await wiki(`action=query&prop=pageprops&titles=${encodeURIComponent(title)}`);
+  const p = page?.query?.pages?.[0];
+  if (p && !p.missing && !p.pageprops?.disambiguation) return p.title;
+
+  const search = await wiki(`action=query&list=search&srlimit=5&srprop=&srsearch=${encodeURIComponent(fallbackSearch)}`);
+  const hit = (search?.query?.search || []).find(
+    (h: any) => !/^(List of|Football in|History of)|women's|\bU-?\d\d\b|disambiguation/i.test(h.title)
+  );
+  return hit?.title || null;
+}
+
+export interface WikiFacts {
+  title: string;
+  text: string; // compact fact sheet for the AI prompt
+}
+
+/** Current facts (infobox + intro) for a player/club/national team. */
+export async function wikiFacts(title: string, searchHint: string): Promise<WikiFacts | null> {
+  const resolved = await resolveTitle(title, searchHint);
+  if (!resolved) return null;
+
+  const [lead, intro] = await Promise.all([
+    wiki(`action=parse&prop=wikitext&section=0&page=${encodeURIComponent(resolved)}`),
+    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1500&titles=${encodeURIComponent(resolved)}`),
+  ]);
+
+  const fields = infobox(lead?.parse?.wikitext || '');
+  const introText: string = intro?.query?.pages?.[0]?.extract || '';
+  if (!fields.length && !introText) return null;
+
+  let text = `Wikipedia article: ${resolved}\n`;
+  for (const [k, v] of fields) {
+    if (text.length > 2200) break;
+    text += `${k}: ${v}\n`;
+  }
+  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1400)}`;
+  return { title: resolved, text };
+}
+
+export interface WikiSquadPlayer {
+  name: string;
+  position: string;
+  nationality?: string;
+  age?: number;
+}
+
+const POS: Record<string, string> = { GK: 'Goalkeeper', DF: 'Defender', MF: 'Midfielder', FW: 'Forward' };
+
+/** Current squad read directly from the article's squad table (no AI, no tokens). */
+export async function wikiSquad(title: string): Promise<WikiSquadPlayer[]> {
+  const sections = await wiki(`action=parse&prop=sections&page=${encodeURIComponent(title)}`);
+  const list: any[] = sections?.parse?.sections || [];
+  const strip = (s: string) => s.replace(/<[^>]+>/g, '').trim();
+  const sec =
+    list.find((s) => /current squad|first[- ]team squad/i.test(strip(s.line))) ||
+    list.find((s) => /^(players|squad)$/i.test(strip(s.line)));
+  if (!sec) return [];
+
+  const page = await wiki(`action=parse&prop=wikitext&section=${sec.index}&page=${encodeURIComponent(title)}`);
+  const wt: string = page?.parse?.wikitext || '';
+  const players: WikiSquadPlayer[] = [];
+  const seen = new Set<string>();
+  const re = /\{\{\s*(?:nat fs g player|nat fs player|fs player|football squad player)\s*\|([^\n]*)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(wt)) && players.length < 30) {
+    const params = m[1];
+    // resolve [[target|label]] first so the '|' inside links doesn't split parameters
+    const flat = params.replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1');
+    const get = (k: string) => {
+      const r = new RegExp(`(?:^|\\|)\\s*${k}\\s*=\\s*([^|}]*)`, 'i').exec(flat);
+      return r ? cleanWikitext(r[1]) : '';
+    };
+    const name = get('name');
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const birth = /birth date and age\|(?:df=y\|)?(\d{4})\|(\d{1,2})\|(\d{1,2})/i.exec(params);
+    let age: number | undefined;
+    if (birth) {
+      const b = new Date(+birth[1], +birth[2] - 1, +birth[3]);
+      age = Math.floor((Date.now() - b.getTime()) / (365.25 * 86400000));
+    }
+    const pos = get('pos').toUpperCase();
+    players.push({ name, position: POS[pos] || pos || 'Unknown', nationality: get('nat') || undefined, age });
+  }
+  return players;
+}

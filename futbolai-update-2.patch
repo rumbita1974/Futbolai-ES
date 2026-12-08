@@ -1,0 +1,829 @@
+From 96a3fec246a4ea8b4935a9e6ba1a943ad3fa9ce3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 18:17:53 +0100
+Subject: [PATCH] Ground AI answers in current Wikipedia data; fix highlights,
+ fun fact, odds labels
+
+- Free models only know up to ~2024 and invent facts: lookups now identify the
+  Wikipedia article (small call), fetch its current infobox + intro, and the AI
+  extracts data from those facts (lib/wiki.ts)
+- Squads read directly from Wikipedia squad tables (no AI tokens)
+- BSD API skipped when Wikipedia data exists (it returned another team's coach)
+- Highlights: 3 date-range requests instead of ~24 per-competition requests that
+  hit football-data's free 10/min limit and returned only old matches; proxy CDN cache
+- Fun fact: rotating hand-checked list instead of AI (AI invented a CL final)
+- Fantasy & Odds: labelled as simulated; removed fake 'Bet365' provider label
+- Cache versions bumped so old wrong answers are not served
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts             |  99 +++++++++++------
+ app/api/football-proxy/route.ts |   8 +-
+ app/fantasy-odds/page.tsx       |   4 +
+ app/page.tsx                    |   4 +-
+ lib/llm.ts                      |   4 +-
+ lib/wiki.ts                     | 181 ++++++++++++++++++++++++++++++++
+ services/aiOddsService.ts       |   2 +-
+ services/groqService.ts         |  33 +++---
+ services/matchesService.ts      | 173 ++++++++++++++++--------------
+ 9 files changed, 377 insertions(+), 131 deletions(-)
+ create mode 100644 lib/wiki.ts
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index 98b1e25..5ec2474 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -7,19 +7,23 @@
+ //  3. A small in-memory cache per serverless instance as a second layer.
+ //  4. Hard caps: short queries only, small max_tokens, best-effort rate limiting.
+ //
++// The free models only know the world up to ~2024, so every lookup is grounded in
++// the CURRENT Wikipedia article (free, no key): identify -> fetch Wikipedia -> extract.
++//
+ // Tasks:
+ //   /api/ai?task=lookup&q=messi&mode=player&lang=en
+ //   /api/ai?task=squad&team=Real%20Madrid&type=club&lang=en
+-//   /api/ai?task=fact&lang=en&day=2026-12-08
+ 
+ import { NextRequest, NextResponse } from 'next/server';
+ import { llmJSON } from '@/lib/llm';
++import { wikiFacts, wikiSquad } from '@/lib/wiki';
+ 
+ export const runtime = 'nodejs';
+ 
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
++const PROMPT_VERSION = 'v3'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -79,18 +83,20 @@ const LOOKUP_SCHEMA = {
+         currentTeam: str,
+         birthDate: { ...str, description: 'YYYY-MM-DD' },
+         nationality: str,
+-        careerGoals: num,
++        careerGoals: { type: 'integer', description: 'Sum of senior club league goals in the infobox; omit if unknown' },
+         careerAssists: num,
+-        internationalAppearances: num,
+-        internationalGoals: num,
+-        majorAchievements: strList,
++        internationalAppearances: { type: 'integer', description: 'Senior national team caps; omit if unknown' },
++        internationalGoals: { type: 'integer', description: 'Senior national team goals; omit if unknown' },
++        majorAchievements: { ...strList, description: 'Trophies actually won, with years; never runner-up places' },
+         careerSummary: { ...str, description: '2-3 sentences' },
+         careerTimeline: {
+           type: 'array',
++          description: 'Senior clubs in order (skip youth and reserve teams)',
+           items: { type: 'object', properties: { team: str, years: str }, required: ['team', 'years'] },
+         },
+         latestTransfer: {
+           type: 'object',
++          description: 'Move to the CURRENT club. fee only if the facts state it, else "Undisclosed"',
+           properties: { fromTeam: str, toTeam: str, date: str, fee: str },
+         },
+       },
+@@ -130,13 +136,14 @@ const SQUAD_SCHEMA = {
+   required: ['players'],
+ };
+ 
+-const FACT_SCHEMA = {
++const IDENTIFY_SCHEMA = {
+   type: 'object',
+   properties: {
+-    fact: { ...str, description: 'Under 200 characters, plain text' },
+-    category: { type: 'string', enum: ['history', 'records', 'players', 'competitions', 'stadia', 'tactics'] },
++    kind: { type: 'string', enum: ['player', 'club', 'national', 'unknown'] },
++    wikipediaTitle: { ...str, description: 'Exact English Wikipedia article title, e.g. "FC Barcelona", "Spain national football team", "Vinícius Júnior"' },
++    country: str,
+   },
+-  required: ['fact', 'category'],
++  required: ['kind', 'wikipediaTitle'],
+ };
+ 
+ const BASE_RULES = (lang: string) =>
+@@ -158,28 +165,64 @@ export async function GET(req: NextRequest) {
+     const q = clean(p.get('q')).toLowerCase();
+     const mode = p.get('mode') === 'team' ? 'team' : p.get('mode') === 'player' ? 'player' : 'auto';
+     if (q.length < 2) return NextResponse.json({ error: 'Query too short' }, { status: 400 });
+-    key = `lookup|${q}|${mode}|${lang}`;
+-    run = () =>
+-      llmJSON({
++    key = `${PROMPT_VERSION}|lookup|${q}|${mode}|${lang}`;
++    run = async () => {
++      // 1. Identify the entity (small call on the smaller model, which has its own quota)
++      const id = await llmJSON<{ kind: string; wikipediaTitle: string; country?: string }>({
+         system:
+-          BASE_RULES(lang) +
+-          ` Identify the football player, club or national team the user means, fixing typos and nicknames ` +
+-          `(e.g. "barca" = FC Barcelona, "vini" = Vinícius Júnior). For ambiguous names choose the most famous. ` +
+-          `Fill "player" only for players and "team" only for clubs/national teams. ` +
+-          `If it is not football-related, return kind "unknown".`,
++          'You map football (soccer) search queries to English Wikipedia article titles. Fix typos and nicknames ' +
++          '("barca" = FC Barcelona, "vini" = Vinícius Júnior, "spain" = Spain national football team). ' +
++          'For ambiguous names choose the most famous. Non-football queries: kind "unknown".',
+         user: `Query: "${q}"` + (mode !== 'auto' ? ` (the user is searching for a ${mode})` : ''),
++        toolName: 'identify',
++        toolDescription: 'Identify the football entity.',
++        schema: IDENTIFY_SCHEMA,
++        maxTokens: 400,
++        models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'],
++      });
++      if (!id.data) return { data: null, error: id.error };
++      if (id.data.kind === 'unknown') {
++        return { data: { kind: 'unknown', name: q, confidence: 0 } };
++      }
++
++      // 2. Current facts from Wikipedia
++      const hint = id.data.kind === 'player' ? 'footballer' : 'football';
++      const facts = await wikiFacts(id.data.wikipediaTitle, `${id.data.wikipediaTitle} ${hint}`);
++
++      // 3. Extract structured data, grounded in those facts
++      const res = await llmJSON<any>({
++        system:
++          BASE_RULES(lang) +
++          (facts
++            ? ` CURRENT FACTS FROM WIKIPEDIA are given below. They are up to date and OVERRIDE your own memory ` +
++              `(your training data is old): current club, coach, titles and years must come from them. ` +
++              `Infobox lines like "years5: 2024– / clubs5: Real Madrid" give the career; "World cup best: Champions (2010, 2026)" gives title years. ` +
++              `List only trophies actually won (never runner-up places as titles). If the facts do not mention something, omit it.`
++            : ` No reference facts were found: only state things you are sure are still true, omit the rest.`) +
++          ` Fill "player" only for players and "team" only for clubs/national teams.`,
++        user:
++          `Entity: ${id.data.wikipediaTitle} (${id.data.kind})` +
++          (facts ? `\n\n--- WIKIPEDIA (${facts.title}) ---\n${facts.text}` : ''),
+         toolName: 'football_entity',
+-        toolDescription: 'Return the identified football entity and its key data.',
++        toolDescription: 'Return the football entity and its key data.',
+         schema: LOOKUP_SCHEMA,
+         maxTokens: 1500,
+       });
++      if (!res.data) return res;
++      return {
++        data: { ...res.data, kind: res.data.kind || id.data.kind, _grounded: !!facts, _wikiTitle: facts?.title },
++      };
++    };
+   } else if (task === 'squad') {
+     const team = clean(p.get('team'));
+     const type = p.get('type') === 'national' ? 'national team' : 'club';
+     if (team.length < 2) return NextResponse.json({ error: 'Team required' }, { status: 400 });
+-    key = `squad|${team.toLowerCase()}|${type}|${lang}`;
+-    run = () =>
+-      llmJSON({
++    key = `${PROMPT_VERSION}|squad|${team.toLowerCase()}|${type}|${lang}`;
++    run = async () => {
++      // Squad tables on Wikipedia are current and need no AI at all
++      const wikiPlayers = await wikiSquad(team);
++      if (wikiPlayers.length >= 11) return { data: { players: wikiPlayers, source: 'Wikipedia' } };
++      const res = await llmJSON<any>({
+         system: BASE_RULES(lang) + ' Return only real players. Omit anyone you are unsure about.',
+         user: `Current squad of ${team} (${type}): up to 23 players.`,
+         toolName: 'squad',
+@@ -187,18 +230,8 @@ export async function GET(req: NextRequest) {
+         schema: SQUAD_SCHEMA,
+         maxTokens: 2000,
+       });
+-  } else if (task === 'fact') {
+-    const day = clean(p.get('day'), 10) || today();
+-    key = `fact|${day}|${lang}`;
+-    run = () =>
+-      llmJSON({
+-        system: BASE_RULES(lang),
+-        user: `Give one interesting, true football fact for ${day}. Vary the topic.`,
+-        toolName: 'fun_fact',
+-        toolDescription: 'Return a football fun fact.',
+-        schema: FACT_SCHEMA,
+-        maxTokens: 500,
+-      });
++      return res.data ? { data: { ...res.data, source: 'AI' } } : res;
++    };
+   } else {
+     return NextResponse.json({ error: 'Unknown task' }, { status: 400 });
+   }
+diff --git a/app/api/football-proxy/route.ts b/app/api/football-proxy/route.ts
+index 5e9005b..2ebe663 100644
+--- a/app/api/football-proxy/route.ts
++++ b/app/api/football-proxy/route.ts
+@@ -34,12 +34,16 @@ export async function GET(request: NextRequest) {
+       console.error(`[Proxy] API returned ${response.status}: ${response.statusText}`);
+       return NextResponse.json(
+         { error: `API returned ${response.status}`, details: await response.text() },
+-        { status: response.status }
++        { status: response.status, headers: { 'Cache-Control': 'no-store' } }
+       );
+     }
+     
+     const data = await response.json();
+-    return NextResponse.json(data);
++    // Share responses between all visitors for 10 minutes via Vercel's CDN:
++    // keeps us far below football-data's free limit of 10 requests/minute.
++    return NextResponse.json(data, {
++      headers: { 'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=3600' },
++    });
+     
+   } catch (error) {
+     console.error('[Proxy] Error:', error);
+diff --git a/app/fantasy-odds/page.tsx b/app/fantasy-odds/page.tsx
+index 1896e4a..36e4686 100644
+--- a/app/fantasy-odds/page.tsx
++++ b/app/fantasy-odds/page.tsx
+@@ -258,6 +258,10 @@ export default function FantasyOddsPage() {
+               </div>
+             </div>
+           </div>
++          <div className="mt-4 rounded-lg border border-yellow-600/50 bg-yellow-900/20 px-4 py-3 text-sm text-yellow-200">
++            ⚠️ Demo only: predictions, probabilities and odds on this page are simulated, not real
++            bookmaker odds or model forecasts. Do not use them for betting.
++          </div>
+         </div>
+ 
+         {/* Featured Match Banner */}
+diff --git a/app/page.tsx b/app/page.tsx
+index f0e39cf..ecdc53a 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -55,7 +55,7 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v2_'; // v2 = new AI route; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v3_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
+ 
+@@ -105,7 +105,7 @@ export default function HomePage() {
+       const keysToRemove: string[] = [];
+       for (let i = 0; i < localStorage.length; i++) {
+         const key = localStorage.key(i);
+-        if (key?.startsWith('search_cache_') || key?.startsWith(CACHE_PREFIX)) {
++        if (key?.startsWith('search_cache_') || key?.startsWith('fai_')) {
+           keysToRemove.push(key);
+         }
+       }
+diff --git a/lib/llm.ts b/lib/llm.ts
+index b578d41..ef1fc92 100644
+--- a/lib/llm.ts
++++ b/lib/llm.ts
+@@ -14,6 +14,8 @@ export interface LLMJSONOptions {
+   toolDescription: string;
+   schema: Record<string, unknown>;
+   maxTokens: number;
++  /** Optional Groq model order for this call (each model has its own free quota) */
++  models?: string[];
+ }
+ 
+ export interface LLMJSONResult<T> {
+@@ -126,7 +128,7 @@ export async function llmJSON<T>(opts: LLMJSONOptions): Promise<LLMJSONResult<T>
+   }
+ 
+   if (process.env.GROQ_API_KEY) {
+-    for (const model of groqModels()) {
++    for (const model of opts.models?.length ? opts.models : groqModels()) {
+       try {
+         const { data, status } = await callGroq<T>(opts, model);
+         if (data) return { data, provider: `groq:${model}` };
+diff --git a/lib/wiki.ts b/lib/wiki.ts
+new file mode 100644
+index 0000000..4856cd9
+--- /dev/null
++++ b/lib/wiki.ts
+@@ -0,0 +1,181 @@
++// lib/wiki.ts — SERVER-SIDE ONLY. Free, current facts from English Wikipedia (no key needed).
++// Used to ground the AI (whose own knowledge is ~2 years old) and to read squads directly.
++
++const API = 'https://en.wikipedia.org/w/api.php?format=json&formatversion=2&redirects=1&origin=*';
++// Wikimedia asks API clients to identify themselves
++const HEADERS = { 'User-Agent': 'FutbolAI/1.0 (https://www.futbolai.org)' };
++
++async function wiki(params: string): Promise<any | null> {
++  try {
++    const res = await fetch(`${API}&${params}`, { headers: HEADERS, signal: AbortSignal.timeout(8000) });
++    if (!res.ok) return null;
++    return await res.json();
++  } catch {
++    return null;
++  }
++}
++
++// --- wikitext cleaning -------------------------------------------------------
++
++function templateToText(inner: string): string {
++  const parts = inner.split('|').map((p) => p.trim());
++  const name = (parts[0] || '').toLowerCase();
++  if (/birth date|start date|death date/.test(name)) {
++    const nums = parts.slice(1).filter((p) => /^\d+$/.test(p));
++    return nums.slice(0, 3).join('-');
++  }
++  if (/^(nowrap|small|nobold|lang|flagicon)/.test(name)) {
++    const plain = parts.slice(1).filter((p) => !p.includes('='));
++    return plain[plain.length - 1] || '';
++  }
++  return ''; // other templates (updaters, citations, ...) carry no useful text here
++}
++
++export function cleanWikitext(v: string): string {
++  let s = v
++    .replace(/<!--[\s\S]*?-->/g, '')
++    .replace(/<ref[^>]*\/>/gi, '')
++    .replace(/<ref[\s\S]*?<\/ref>/gi, '')
++    .replace(/<br\s*\/?>/gi, ', ');
++  // resolve templates from the inside out
++  for (let i = 0; i < 6 && /\{\{/.test(s); i++) {
++    s = s.replace(/\{\{([^{}]*)\}\}/g, (_, inner) => templateToText(inner));
++  }
++  s = s
++    .replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1') // [[target|label]] -> label
++    .replace(/'''?/g, '')
++    .replace(/<[^>]+>/g, '')
++    .replace(/\s+/g, ' ')
++    .trim();
++  return s;
++}
++
++// Split on '|' that are not inside nested {{templates}} or [[links]]
++function splitTopLevel(text: string): string[] {
++  const parts: string[] = [];
++  let depth = 0;
++  let cur = '';
++  for (let i = 0; i < text.length; i++) {
++    const two = text.slice(i, i + 2);
++    if (two === '{{' || two === '[[') { depth++; cur += two; i++; continue; }
++    if ((two === '}}' || two === ']]') && depth > 0) { depth--; cur += two; i++; continue; }
++    if (text[i] === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
++    cur += text[i];
++  }
++  parts.push(cur);
++  return parts;
++}
++
++// Pull "key = value" pairs out of the first {{Infobox ...}} block
++function infobox(wikitext: string): Array<[string, string]> {
++  const start = wikitext.search(/\{\{\s*Infobox/i);
++  if (start < 0) return [];
++  let depth = 0;
++  let end = start;
++  for (let i = start; i < wikitext.length - 1; i++) {
++    if (wikitext[i] === '{' && wikitext[i + 1] === '{') { depth++; i++; }
++    else if (wikitext[i] === '}' && wikitext[i + 1] === '}') { depth--; i++; if (depth === 0) { end = i; break; } }
++  }
++  const block = wikitext.slice(start + 2, end - 1);
++  const skip = /image|caption|logo|badge|kit|pattern|leftarm|rightarm|body|shorts|socks|alt|upright|website|signature|module|medaltemplates|pixels|size|map|fullname|name_?local|nickname|other_?names|abbr|height|update|youth|^elo/i;
++  const out: Array<[string, string]> = [];
++  for (const line of splitTopLevel(block).slice(1)) {
++    const eq = line.indexOf('=');
++    if (eq < 0) continue;
++    const key = line.slice(0, eq).trim();
++    if (!key || skip.test(key)) continue;
++    const val = cleanWikitext(line.slice(eq + 1)).slice(0, 220);
++    if (val) out.push([key, val]);
++  }
++  return out;
++}
++
++// --- page lookup -------------------------------------------------------------
++
++async function resolveTitle(title: string, fallbackSearch: string): Promise<string | null> {
++  const page = await wiki(`action=query&prop=pageprops&titles=${encodeURIComponent(title)}`);
++  const p = page?.query?.pages?.[0];
++  if (p && !p.missing && !p.pageprops?.disambiguation) return p.title;
++
++  const search = await wiki(`action=query&list=search&srlimit=5&srprop=&srsearch=${encodeURIComponent(fallbackSearch)}`);
++  const hit = (search?.query?.search || []).find(
++    (h: any) => !/^(List of|Football in|History of)|women's|\bU-?\d\d\b|disambiguation/i.test(h.title)
++  );
++  return hit?.title || null;
++}
++
++export interface WikiFacts {
++  title: string;
++  text: string; // compact fact sheet for the AI prompt
++}
++
++/** Current facts (infobox + intro) for a player/club/national team. */
++export async function wikiFacts(title: string, searchHint: string): Promise<WikiFacts | null> {
++  const resolved = await resolveTitle(title, searchHint);
++  if (!resolved) return null;
++
++  const [lead, intro] = await Promise.all([
++    wiki(`action=parse&prop=wikitext&section=0&page=${encodeURIComponent(resolved)}`),
++    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1500&titles=${encodeURIComponent(resolved)}`),
++  ]);
++
++  const fields = infobox(lead?.parse?.wikitext || '');
++  const introText: string = intro?.query?.pages?.[0]?.extract || '';
++  if (!fields.length && !introText) return null;
++
++  let text = `Wikipedia article: ${resolved}\n`;
++  for (const [k, v] of fields) {
++    if (text.length > 2200) break;
++    text += `${k}: ${v}\n`;
++  }
++  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1400)}`;
++  return { title: resolved, text };
++}
++
++export interface WikiSquadPlayer {
++  name: string;
++  position: string;
++  nationality?: string;
++  age?: number;
++}
++
++const POS: Record<string, string> = { GK: 'Goalkeeper', DF: 'Defender', MF: 'Midfielder', FW: 'Forward' };
++
++/** Current squad read directly from the article's squad table (no AI, no tokens). */
++export async function wikiSquad(title: string): Promise<WikiSquadPlayer[]> {
++  const sections = await wiki(`action=parse&prop=sections&page=${encodeURIComponent(title)}`);
++  const list: any[] = sections?.parse?.sections || [];
++  const strip = (s: string) => s.replace(/<[^>]+>/g, '').trim();
++  const sec =
++    list.find((s) => /current squad|first[- ]team squad/i.test(strip(s.line))) ||
++    list.find((s) => /^(players|squad)$/i.test(strip(s.line)));
++  if (!sec) return [];
++
++  const page = await wiki(`action=parse&prop=wikitext&section=${sec.index}&page=${encodeURIComponent(title)}`);
++  const wt: string = page?.parse?.wikitext || '';
++  const players: WikiSquadPlayer[] = [];
++  const seen = new Set<string>();
++  const re = /\{\{\s*(?:nat fs g player|nat fs player|fs player|football squad player)\s*\|([^\n]*)/gi;
++  let m: RegExpExecArray | null;
++  while ((m = re.exec(wt)) && players.length < 30) {
++    const params = m[1];
++    // resolve [[target|label]] first so the '|' inside links doesn't split parameters
++    const flat = params.replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1');
++    const get = (k: string) => {
++      const r = new RegExp(`(?:^|\\|)\\s*${k}\\s*=\\s*([^|}]*)`, 'i').exec(flat);
++      return r ? cleanWikitext(r[1]) : '';
++    };
++    const name = get('name');
++    if (!name || seen.has(name)) continue;
++    seen.add(name);
++    const birth = /birth date and age\|(?:df=y\|)?(\d{4})\|(\d{1,2})\|(\d{1,2})/i.exec(params);
++    let age: number | undefined;
++    if (birth) {
++      const b = new Date(+birth[1], +birth[2] - 1, +birth[3]);
++      age = Math.floor((Date.now() - b.getTime()) / (365.25 * 86400000));
++    }
++    const pos = get('pos').toUpperCase();
++    players.push({ name, position: POS[pos] || pos || 'Unknown', nationality: get('nat') || undefined, age });
++  }
++  return players;
++}
+diff --git a/services/aiOddsService.ts b/services/aiOddsService.ts
+index 39a0232..863b1cb 100644
+--- a/services/aiOddsService.ts
++++ b/services/aiOddsService.ts
+@@ -108,7 +108,7 @@ const generateOdds = (homeTeam: string, awayTeam: string, league: string) => {
+     home: (1 / homeWinProb * margin).toFixed(2),
+     draw: (1 / drawProb * margin).toFixed(2),
+     away: (1 / awayWinProb * margin).toFixed(2),
+-    provider: 'Bet365'
++    provider: 'Simulated (not real odds)'
+   };
+ };
+ 
+diff --git a/services/groqService.ts b/services/groqService.ts
+index 7c29c9b..45df14b 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -89,6 +89,8 @@ const cache = new Map<string, { data: GROQSearchResponse; timestamp: number }>()
+ // ============================================================================
+ 
+ interface LookupResult {
++  _grounded?: boolean;
++  _wikiTitle?: string;
+   kind: 'player' | 'club' | 'national' | 'unknown';
+   name: string;
+   country?: string;
+@@ -123,7 +125,8 @@ interface LookupResult {
+ 
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+-    const res = await fetch(`/api/ai?${new URLSearchParams(params).toString()}`);
++    // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '3' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+@@ -156,7 +159,7 @@ function playerFromLookup(l: LookupResult): Player {
+     careerSummary: p.careerSummary || '',
+     careerTimeline: p.careerTimeline?.length ? p.careerTimeline : undefined,
+     latestTransfer: p.latestTransfer?.toTeam ? p.latestTransfer : undefined,
+-    _source: 'AI',
++    _source: l._grounded ? 'Wikipedia + AI' : 'AI',
+     _lastVerified: new Date().toISOString(),
+   };
+ }
+@@ -172,7 +175,7 @@ function achievementsFromLookup(l: LookupResult | null): Team['majorAchievements
+ }
+ 
+ async function generateAISquad(teamName: string, teamType: 'club' | 'national', language: string): Promise<Player[]> {
+-  const res = await callAI<{ players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
++  const res = await callAI<{ source?: string; players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
+     task: 'squad',
+     team: teamName,
+     type: teamType,
+@@ -186,7 +189,7 @@ async function generateAISquad(teamName: string, teamType: 'club' | 'national',
+     currentTeam: teamName,
+     majorAchievements: [],
+     careerSummary: `${p.name} plays for ${teamName}.`,
+-    _source: 'AI Generated',
++    _source: res?.source === 'Wikipedia' ? 'Wikipedia' : 'AI Generated',
+     _lastVerified: new Date().toISOString(),
+   }));
+ }
+@@ -207,8 +210,10 @@ async function searchPlayer(query: string, lookup: LookupResult | null, steps: s
+       teams: [],
+       youtubeQuery: `${player.name} highlights ${SEASON_YEAR}`,
+       _metadata: meta({
++        source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
+         confidence: lookup.confidence,
+-        warning: 'AI-generated profile — figures may be out of date.',
++        verified: !!lookup._grounded,
++        warning: lookup._grounded ? undefined : 'AI-generated profile — figures may be out of date.',
+         verificationSteps: steps,
+         originalQuery: query,
+         correctedQuery: lookup.name !== query ? lookup.name : undefined,
+@@ -583,7 +588,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+   result = await searchFootballDataAPI(name, lookup?.country);
+   if (result) source = 'Football Data API';
+ 
+-  if (!result) {
++  if (!result && !lookup?._grounded) {
+     steps.push('📡 Trying BSD API...');
+     result = await searchBSDAPI(name, teamType);
+     if (result) source = 'BSD API';
+@@ -594,14 +599,16 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+     const t = result.team;
+     // Fill gaps from the AI lookup (coach, summary, honours) — no extra call
+     if (lookup?.team) {
+-      if (!t.currentCoach || t.currentCoach === 'Information not available') t.currentCoach = lookup.team.coach;
++      if (lookup._grounded || !t.currentCoach || t.currentCoach === 'Information not available') {
++        t.currentCoach = lookup.team.coach || t.currentCoach;
++      }
+       if (!t.stadium || t.stadium.startsWith('Venue ID')) t.stadium = lookup.team.stadium || t.stadium;
+       if (!t.foundedYear) t.foundedYear = orUndef(lookup.team.foundedYear);
+       t.summary = lookup.team.summary;
+       t.majorAchievements = achievementsFromLookup(lookup);
+     }
+     if (result.players.length === 0) {
+-      steps.push('🤖 No squad data, asking AI...');
++      steps.push('📚 Squad from Wikipedia...');
+       result.players = await generateAISquad(t.name, t.type, language);
+     }
+     return {
+@@ -632,7 +639,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+   }
+ 
+   // No API data: build the team from AI
+-  steps.push('🤖 No API data, using AI for team and squad...');
++  steps.push(lookup._grounded ? '📚 Team from Wikipedia, squad from Wikipedia...' : '🤖 No API data, using AI for team and squad...');
+   const aiTeam: Team = {
+     name,
+     type: teamType,
+@@ -642,8 +649,8 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+     foundedYear: orUndef(lookup.team?.foundedYear),
+     summary: lookup.team?.summary,
+     majorAchievements: achievementsFromLookup(lookup),
+-    _source: 'AI',
+-    _verified: false,
++    _source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
++    _verified: !!lookup._grounded,
+     _confidence: lookup.confidence,
+   };
+   const aiPlayers = await generateAISquad(name, teamType, language);
+@@ -656,7 +663,9 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+       confidence: lookup.confidence,
+       hasSquad: aiPlayers.length > 0,
+       squadCount: aiPlayers.length,
+-      warning: 'Team data generated by AI — may not be accurate',
++      source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
++      verified: !!lookup._grounded,
++      warning: lookup._grounded ? undefined : 'Team data generated by AI — may not be accurate',
+       verificationSteps: steps,
+       originalQuery: query,
+       correctedQuery: name !== query ? name : undefined,
+diff --git a/services/matchesService.ts b/services/matchesService.ts
+index 91087d3..d08a715 100644
+--- a/services/matchesService.ts
++++ b/services/matchesService.ts
+@@ -164,6 +164,50 @@ const fetchFromFootballData = async (
+   }
+ };
+ 
++// One request for ALL competitions in a date window (football-data allows max 10 days per call).
++// Replaces ~24 per-competition requests that blew through the free plan's 10 requests/minute.
++const ymd = (d: Date) => d.toISOString().slice(0, 10);
++
++const fetchMatchesByDate = async (
++  from: Date,
++  to: Date,
++  matchStatus: 'FINISHED' | 'SCHEDULED'
++): Promise<MatchResult[]> => {
++  const statusParam = matchStatus === 'FINISHED' ? 'FINISHED' : 'SCHEDULED,TIMED';
++  const endpoint = `/matches?dateFrom=${ymd(from)}&dateTo=${ymd(to)}&status=${statusParam}`;
++  const cacheKey = `fd_range_${endpoint}`;
++  const cached = getCachedData<MatchResult[]>(cacheKey);
++  if (cached) return cached.data;
++
++  try {
++    const response = await fetch(`/api/football-proxy?endpoint=${encodeURIComponent(endpoint)}`, {
++      signal: AbortSignal.timeout(10000),
++    });
++    if (!response.ok) {
++      console.warn(`[FootballData] ${endpoint} failed: ${response.status}`);
++      return [];
++    }
++    const data = await response.json();
++    const matches: MatchResult[] = (data.matches || []).map((match: any) => ({
++      id: match.id.toString(),
++      homeTeam: { name: match.homeTeam?.name || 'TBD', goals: match.score?.fullTime?.home ?? 0 },
++      awayTeam: { name: match.awayTeam?.name || 'TBD', goals: match.score?.fullTime?.away ?? 0 },
++      date: match.utcDate,
++      status: match.status === 'FINISHED' ? 'FINISHED' : 'SCHEDULED',
++      competition: match.competition?.name || 'Other',
++      venue: match.venue,
++      _source: 'football-data',
++      _verified: true,
++      _confidence: 'high',
++    }));
++    setCachedData(cacheKey, matches);
++    return matches;
++  } catch (error) {
++    console.error(`[FootballData] Error for ${endpoint}:`, error);
++    return [];
++  }
++};
++
+ // HELPER FUNCTIONS
+ const getLeagueName = (leagueId: string, fallback: string): string => {
+   const names: Record<string, string> = {
+@@ -322,22 +366,14 @@ export const getLatestResults = async (): Promise<MatchResult[]> => {
+   
+   console.log('[Matches] Fetching recent results (last 14 days)...');
+   
+-  const allMatches: MatchResult[] = [];
+-  const competitions = getAllCompetitions();
+-  
+-  for (const compId of competitions) {
+-    try {
+-      const matches = await fetchFromFootballData(compId, 'FINISHED', 50);
+-      if (matches.length > 0) {
+-        allMatches.push(...matches);
+-        console.log(`[Matches] Raw ${compId} matches: ${matches.length}`);
+-      }
+-      // Add delay to avoid rate limiting
+-      await new Promise(resolve => setTimeout(resolve, 100));
+-    } catch (error) {
+-      console.warn(`[Matches] Failed to fetch ${compId}:`, error);
+-    }
+-  }
++  // Two 7-day windows cover the last 14 days (API max is 10 days per call)
++  const now = new Date();
++  const d7 = new Date(now.getTime() - 7 * 86400000);
++  const d14 = new Date(now.getTime() - 14 * 86400000);
++  const allMatches: MatchResult[] = [
++    ...(await fetchMatchesByDate(d7, now, 'FINISHED')),
++    ...(await fetchMatchesByDate(d14, new Date(d7.getTime() - 86400000), 'FINISHED')),
++  ];
+   
+   // Filter for recent results (last 14 days)
+   const recentMatches = filterMatchesForRecentResults(allMatches);
+@@ -364,7 +400,9 @@ export const getLatestResultsByLeague = async (): Promise<LeagueGroupedMatches>
+   const grouped: LeagueGroupedMatches = {};
+   
+   allMatches.forEach(match => {
+-    const leagueId = getLeagueIdFromCompetition(match.competition);
++    const knownId = getLeagueIdFromCompetition(match.competition);
++    // Unknown competitions (Eredivisie, Championship...) get their own group instead of one mixed 'other'
++    const leagueId = knownId === 'other' ? match.competition : knownId;
+     
+     if (!grouped[leagueId]) {
+       grouped[leagueId] = {
+@@ -417,21 +455,8 @@ export const getUpcomingMatches = async (): Promise<MatchResult[]> => {
+   
+   console.log('[Matches] Fetching upcoming matches (next 7 days)...');
+   
+-  const allMatches: MatchResult[] = [];
+-  const competitions = getAllCompetitions();
+-  
+-  for (const compId of competitions) {
+-    try {
+-      const matches = await fetchFromFootballData(compId, 'SCHEDULED', 50);
+-      if (matches.length > 0) {
+-        allMatches.push(...matches);
+-        console.log(`[Matches] Raw upcoming ${compId} matches: ${matches.length}`);
+-      }
+-      await new Promise(resolve => setTimeout(resolve, 100));
+-    } catch (error) {
+-      console.warn(`[Matches] Failed to fetch upcoming ${compId}:`, error);
+-    }
+-  }
++  const now = new Date();
++  const allMatches: MatchResult[] = await fetchMatchesByDate(now, new Date(now.getTime() + 7 * 86400000), 'SCHEDULED');
+   
+   // Filter for upcoming matches (next 7 days)
+   const upcomingMatches = filterMatchesForUpcomingMatches(allMatches);
+@@ -458,7 +483,9 @@ export const getUpcomingMatchesGrouped = async (): Promise<LeagueGroupedMatches>
+   const grouped: LeagueGroupedMatches = {};
+   
+   upcomingMatches.forEach(match => {
+-    const leagueId = getLeagueIdFromCompetition(match.competition);
++    const knownId = getLeagueIdFromCompetition(match.competition);
++    // Unknown competitions (Eredivisie, Championship...) get their own group instead of one mixed 'other'
++    const leagueId = knownId === 'other' ? match.competition : knownId;
+     
+     if (!grouped[leagueId]) {
+       grouped[leagueId] = {
+@@ -508,54 +535,40 @@ export const getUpcomingMatchesByWeek = async (): Promise<MatchResult[]> => {
+   return getUpcomingMatches();
+ };
+ 
+-// Fun fact of the day — generated by AI via /api/ai (cached for the whole day at the CDN)
++// Fun fact of the day — picked from a hand-checked list, rotating daily.
++// (AI-generated facts were removed: free models invented "facts".)
++const VERIFIED_FACTS: Array<{ text: string; category: string }> = [
++  { text: 'Spain won the 2026 FIFA World Cup, beating Argentina 1-0 after extra time in the final in New York New Jersey. It was their second world title after 2010.', category: 'competitions' },
++  { text: 'The 2026 World Cup was the first with 48 teams and 104 matches, hosted by the USA, Canada and Mexico.', category: 'competitions' },
++  { text: 'Brazil have won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).', category: 'records' },
++  { text: 'The first FIFA World Cup was held in 1930 in Uruguay, and the hosts won it.', category: 'history' },
++  { text: 'Pelé is the only player to have won three World Cups (1958, 1962 and 1970).', category: 'players' },
++  { text: 'Italy (1934, 1938, 1982, 2006) and Germany (1954, 1974, 1990, 2014) have each won the World Cup four times.', category: 'records' },
++  { text: 'Spain have won the European Championship four times (1964, 2008, 2012, 2024), more than any other nation.', category: 'records' },
++  { text: 'Just Fontaine scored 13 goals for France at the 1958 World Cup.', category: 'players' },
++  { text: "Lionel Messi won his eighth Ballon d'Or in 2023, a record.", category: 'players' },
++  { text: 'Real Madrid won the first five European Cups, from 1956 to 1960.', category: 'history' },
++  { text: 'The European Cup was relaunched as the UEFA Champions League in the 1992-93 season.', category: 'competitions' },
++  { text: 'Ajax won three European Cups in a row, from 1971 to 1973.', category: 'history' },
++  { text: "Arsenal's 2003-04 \"Invincibles\" went the entire 38-game Premier League season unbeaten.", category: 'records' },
++  { text: 'Leicester City won the 2015-16 Premier League after starting the season as 5000-1 outsiders.', category: 'history' },
++  { text: 'Sadio Mané scored the fastest hat-trick in Premier League history: 2 minutes 56 seconds, for Southampton in 2015.', category: 'records' },
++  { text: 'Shane Long scored the fastest Premier League goal, after 7.69 seconds, in 2019.', category: 'records' },
++  { text: 'Sheffield FC, founded in 1857, is recognised by FIFA as the oldest football club in the world.', category: 'history' },
++  { text: 'The penalty kick was introduced into the Laws of the Game in 1891.', category: 'history' },
++  { text: 'Yellow and red cards were first used at the 1970 World Cup in Mexico.', category: 'history' },
++  { text: "Cristiano Ronaldo is the all-time top scorer in men's international football.", category: 'players' },
++];
++
+ export const getDailyFootballFact = async (): Promise<FootballFunFact> => {
+-  const cacheKey = 'daily_football_fact';
+-  const cached = getCachedData<FootballFunFact>(cacheKey);
+-  if (cached) return cached.data;
+-  
+-  try {
+-    const day = new Date().toISOString().slice(0, 10);
+-    const res = await fetch(`/api/ai?task=fact&lang=en&day=${day}`);
+-    if (!res.ok) throw new Error(`fact API ${res.status}`);
+-    const json = await res.json();
+-    if (!json?.data?.fact) throw new Error('empty fact');
+-    
+-    const fact: FootballFunFact = {
+-      title: 'Football Fact of the Day',
+-      description: String(json.data.fact).replace(/[*#_`]/g, '').trim(),
+-      category: json.data.category || 'history',
+-      _source: 'ai'
+-    };
+-    
+-    setCachedData(cacheKey, fact);
+-    return fact;
+-    
+-  } catch (error) {
+-    console.error('Failed to fetch football fact:', error);
+-    
+-    // Fallback facts
+-    const fallbackFacts = [
+-      'The fastest hat-trick in Premier League history was scored by Sadio Mané in 2 minutes 56 seconds.',
+-      'Brazil has won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).',
+-      'The first ever football World Cup was held in 1930 in Uruguay, and was won by the host nation.',
+-      'Lionel Messi holds the record for most Ballon d\'Or awards with 8 wins.',
+-      'Real Madrid has won the UEFA Champions League more times than any other club.',
+-      'The fastest goal in Premier League history was scored by Shane Long in 7.69 seconds in 2019.'
+-    ];
+-    
+-    const randomFallback = fallbackFacts[Math.floor(Math.random() * fallbackFacts.length)];
+-    
+-    const fact: FootballFunFact = {
+-      title: 'Football Fact',
+-      description: randomFallback,
+-      category: 'records',
+-      _source: 'fallback'
+-    };
+-    
+-    setCachedData(cacheKey, fact);
+-    return fact;
+-  }
++  const dayNumber = Math.floor(Date.now() / 86400000);
++  const pick = VERIFIED_FACTS[dayNumber % VERIFIED_FACTS.length];
++  return {
++    title: 'Football Fact of the Day',
++    description: pick.text,
++    category: pick.category,
++    _source: 'verified',
++  };
+ };
+ 
+ // Other exports (kept for compatibility)
+-- 
+2.43.0
+

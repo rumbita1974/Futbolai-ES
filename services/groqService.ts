@@ -89,6 +89,8 @@ const cache = new Map<string, { data: GROQSearchResponse; timestamp: number }>()
 // ============================================================================
 
 interface LookupResult {
+  _grounded?: boolean;
+  _wikiTitle?: string;
   kind: 'player' | 'club' | 'national' | 'unknown';
   name: string;
   country?: string;
@@ -123,7 +125,8 @@ interface LookupResult {
 
 async function callAI<T>(params: Record<string, string>): Promise<T | null> {
   try {
-    const res = await fetch(`/api/ai?${new URLSearchParams(params).toString()}`);
+    // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '3' }).toString()}`);
     if (!res.ok) {
       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
       return null;
@@ -156,7 +159,7 @@ function playerFromLookup(l: LookupResult): Player {
     careerSummary: p.careerSummary || '',
     careerTimeline: p.careerTimeline?.length ? p.careerTimeline : undefined,
     latestTransfer: p.latestTransfer?.toTeam ? p.latestTransfer : undefined,
-    _source: 'AI',
+    _source: l._grounded ? 'Wikipedia + AI' : 'AI',
     _lastVerified: new Date().toISOString(),
   };
 }
@@ -172,7 +175,7 @@ function achievementsFromLookup(l: LookupResult | null): Team['majorAchievements
 }
 
 async function generateAISquad(teamName: string, teamType: 'club' | 'national', language: string): Promise<Player[]> {
-  const res = await callAI<{ players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
+  const res = await callAI<{ source?: string; players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
     task: 'squad',
     team: teamName,
     type: teamType,
@@ -186,7 +189,7 @@ async function generateAISquad(teamName: string, teamType: 'club' | 'national', 
     currentTeam: teamName,
     majorAchievements: [],
     careerSummary: `${p.name} plays for ${teamName}.`,
-    _source: 'AI Generated',
+    _source: res?.source === 'Wikipedia' ? 'Wikipedia' : 'AI Generated',
     _lastVerified: new Date().toISOString(),
   }));
 }
@@ -207,8 +210,10 @@ async function searchPlayer(query: string, lookup: LookupResult | null, steps: s
       teams: [],
       youtubeQuery: `${player.name} highlights ${SEASON_YEAR}`,
       _metadata: meta({
+        source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
         confidence: lookup.confidence,
-        warning: 'AI-generated profile — figures may be out of date.',
+        verified: !!lookup._grounded,
+        warning: lookup._grounded ? undefined : 'AI-generated profile — figures may be out of date.',
         verificationSteps: steps,
         originalQuery: query,
         correctedQuery: lookup.name !== query ? lookup.name : undefined,
@@ -583,7 +588,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
   result = await searchFootballDataAPI(name, lookup?.country);
   if (result) source = 'Football Data API';
 
-  if (!result) {
+  if (!result && !lookup?._grounded) {
     steps.push('📡 Trying BSD API...');
     result = await searchBSDAPI(name, teamType);
     if (result) source = 'BSD API';
@@ -594,14 +599,16 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
     const t = result.team;
     // Fill gaps from the AI lookup (coach, summary, honours) — no extra call
     if (lookup?.team) {
-      if (!t.currentCoach || t.currentCoach === 'Information not available') t.currentCoach = lookup.team.coach;
+      if (lookup._grounded || !t.currentCoach || t.currentCoach === 'Information not available') {
+        t.currentCoach = lookup.team.coach || t.currentCoach;
+      }
       if (!t.stadium || t.stadium.startsWith('Venue ID')) t.stadium = lookup.team.stadium || t.stadium;
       if (!t.foundedYear) t.foundedYear = orUndef(lookup.team.foundedYear);
       t.summary = lookup.team.summary;
       t.majorAchievements = achievementsFromLookup(lookup);
     }
     if (result.players.length === 0) {
-      steps.push('🤖 No squad data, asking AI...');
+      steps.push('📚 Squad from Wikipedia...');
       result.players = await generateAISquad(t.name, t.type, language);
     }
     return {
@@ -632,7 +639,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
   }
 
   // No API data: build the team from AI
-  steps.push('🤖 No API data, using AI for team and squad...');
+  steps.push(lookup._grounded ? '📚 Team from Wikipedia, squad from Wikipedia...' : '🤖 No API data, using AI for team and squad...');
   const aiTeam: Team = {
     name,
     type: teamType,
@@ -642,8 +649,8 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
     foundedYear: orUndef(lookup.team?.foundedYear),
     summary: lookup.team?.summary,
     majorAchievements: achievementsFromLookup(lookup),
-    _source: 'AI',
-    _verified: false,
+    _source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
+    _verified: !!lookup._grounded,
     _confidence: lookup.confidence,
   };
   const aiPlayers = await generateAISquad(name, teamType, language);
@@ -656,7 +663,9 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
       confidence: lookup.confidence,
       hasSquad: aiPlayers.length > 0,
       squadCount: aiPlayers.length,
-      warning: 'Team data generated by AI — may not be accurate',
+      source: lookup._grounded ? 'Wikipedia + AI' : 'AI',
+      verified: !!lookup._grounded,
+      warning: lookup._grounded ? undefined : 'Team data generated by AI — may not be accurate',
       verificationSteps: steps,
       originalQuery: query,
       correctedQuery: name !== query ? name : undefined,

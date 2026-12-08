@@ -258,6 +258,10 @@ export default function FantasyOddsPage() {
               </div>
             </div>
           </div>
+          <div className="mt-4 rounded-lg border border-yellow-600/50 bg-yellow-900/20 px-4 py-3 text-sm text-yellow-200">
+            ⚠️ Demo only: predictions, probabilities and odds on this page are simulated, not real
+            bookmaker odds or model forecasts. Do not use them for betting.
+          </div>
         </div>
 
         {/* Featured Match Banner */}
