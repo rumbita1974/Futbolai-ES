@@ -127,7 +127,7 @@ export default function EnhancedSearchResults({
   // Safely handle props
   const safePlayers = Array.isArray(players) ? players : [];
   const safeTeams = Array.isArray(teams) ? teams : [];
-  const safeYoutubeQuery = youtubeQuery || `${searchTerm} football highlights 2025`;
+  const safeYoutubeQuery = youtubeQuery || `${searchTerm} football highlights ${new Date().getFullYear()}`;
 
   // CASCADING MANAGER LOOKUP - Priority order:
   // 1. From players array (TheSportsDB)
@@ -331,14 +331,15 @@ export default function EnhancedSearchResults({
     };
 
     // Apply enhancements if available
+    // Prefer the live AI data on the player; the table above is only a fallback.
     const enhancement = playerEnhancements[player.name];
     if (enhancement) {
-      Object.assign(enriched, enhancement);
-    } else {
-      // Default enhancements based on position
-      enriched.preferredPosition = player.position || 'Unknown';
-      enriched.preferredFoot = 'Right'; // Default
+      for (const [k, v] of Object.entries(enhancement)) {
+        if ((enriched as any)[k] === undefined) (enriched as any)[k] = v;
+      }
     }
+    if (!enriched.preferredPosition) enriched.preferredPosition = player.position || undefined;
+    // No guessed preferred foot: only show it when we actually know it.
 
     return enriched;
   };
@@ -524,6 +525,9 @@ export default function EnhancedSearchResults({
                             {` Currently managed by ${managerName}.`}
                             {team.stadium && ` Home matches are played at ${team.stadium}.`}
                           </p>
+                          {team.summary && (
+                            <p className="text-gray-700 leading-relaxed mt-3">{team.summary}</p>
+                          )}
                           
                           {/* Achievement Summary */}
                           {Object.values(achievements).flat().length > 0 && (

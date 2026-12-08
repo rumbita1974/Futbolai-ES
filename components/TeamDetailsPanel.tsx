@@ -454,7 +454,7 @@ export default function TeamDetailsPanel() {
           </p>
           <div className="mt-4 p-4 bg-gradient-to-r from-blue-50 to-green-50 rounded-lg border border-blue-200 max-w-md mx-auto">
             <p className="text-sm text-gray-600">
-              <span className="font-medium">Note:</span> We are using Groq AI + Wikipedia to fetch the latest squad data.
+              <span className="font-medium">Note:</span> Squad data comes from football data APIs, with AI filling gaps.
             </p>
           </div>
         </div>

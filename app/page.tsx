@@ -47,17 +47,23 @@ export default function HomePage() {
     
     // Team indicators
     const indicators = ['fc', 'united', 'city', 'cf', 'afc', 'as', 'real', 'fcb', 'ac'];
-    if (indicators.some(indicator => queryLower.includes(indicator))) return true;
+    // whole words only, so "Lucas" or "Isaac" don't count as teams
+    const words = queryLower.split(/\s+/);
+    if (indicators.some(indicator => words.includes(indicator))) return true;
     
     return false;
   };
 
   // Cache management
-  const getCachedResult = (query: string): SearchResult | null => {
+  const CACHE_PREFIX = 'fai_v2_'; // v2 = new AI route; old cached entries are ignored
+  const cacheKeyFor = (query: string, team: boolean) =>
+    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
+
+  const getCachedResult = (query: string, team: boolean): SearchResult | null => {
     try {
       if (typeof window === 'undefined') return null;
       
-      const cacheKey = `search_cache_${query.toLowerCase()}_${language}`;
+      const cacheKey = cacheKeyFor(query, team);
       const cached = localStorage.getItem(cacheKey);
       if (!cached) return null;
       
@@ -76,11 +82,11 @@ export default function HomePage() {
     }
   };
 
-  const setCachedResult = (query: string, data: SearchResult) => {
+  const setCachedResult = (query: string, data: SearchResult, team: boolean) => {
     try {
       if (typeof window === 'undefined') return;
       
-      const cacheKey = `search_cache_${query.toLowerCase()}_${language}`;
+      const cacheKey = cacheKeyFor(query, team);
       const cacheItem = {
         data,
         timestamp: Date.now(),
@@ -99,7 +105,7 @@ export default function HomePage() {
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key?.startsWith('search_cache_')) {
+        if (key?.startsWith('search_cache_') || key?.startsWith(CACHE_PREFIX)) {
           keysToRemove.push(key);
         }
       }
@@ -131,169 +137,19 @@ export default function HomePage() {
       if (now - lastSearchTimeRef.current > 2000) {
         setSearchQuery(searchParam);
         const isTeam = detectTeamSearch(searchParam);
-        if (isTeam) setActiveTab('team');
+        setActiveTab(isTeam ? 'team' : 'player');
         hasAutoSearchedRef.current = true;
         lastSearchTimeRef.current = now;
         
         setTimeout(() => {
-          handleSearchWithCache(searchParam, false, true);
+          handleSearchWithCache(searchParam, false, isTeam);
         }, 300);
       }
     }
   }, [searchParams]);
 
-  // ENHANCEMENT: Add player career timeline data
-  const enhancePlayerData = (player: Player): Player => {
-    // Only add data for known players
-    if (player.name === 'Lionel Messi') {
-      return {
-        ...player,
-        preferredPosition: 'Right Winger / False 9',
-        preferredFoot: 'Left',
-        careerTimeline: [
-          { team: 'Barcelona', years: '2004-2021', appearances: 778, goals: 672 },
-          { team: 'Paris Saint-Germain', years: '2021-2023', appearances: 75, goals: 32 },
-          { team: 'Inter Miami', years: '2023-', appearances: 34, goals: 28 }
-        ],
-        latestTransfer: {
-          fromTeam: 'Paris Saint-Germain',
-          toTeam: 'Inter Miami',
-          date: '2023-07-15',
-          fee: 'Free Transfer'
-        }
-      };
-    }
-    if (player.name === 'Cristiano Ronaldo') {
-      return {
-        ...player,
-        preferredPosition: 'Left Winger / Striker',
-        preferredFoot: 'Right',
-        careerTimeline: [
-          { team: 'Sporting CP', years: '2002-2003', appearances: 31, goals: 5 },
-          { team: 'Manchester United', years: '2003-2009', appearances: 292, goals: 118 },
-          { team: 'Real Madrid', years: '2009-2018', appearances: 438, goals: 450 },
-          { team: 'Juventus', years: '2018-2021', appearances: 134, goals: 101 },
-          { team: 'Manchester United', years: '2021-2022', appearances: 54, goals: 27 },
-          { team: 'Al-Nassr', years: '2023-', appearances: 45, goals: 44 }
-        ],
-        latestTransfer: {
-          fromTeam: 'Manchester United',
-          toTeam: 'Al-Nassr',
-          date: '2023-01-01',
-          fee: 'Free Transfer'
-        }
-      };
-    }
-    if (player.name === 'Kylian Mbappé') {
-      return {
-        ...player,
-        preferredPosition: 'Left Winger / Striker',
-        preferredFoot: 'Right',
-        careerTimeline: [
-          { team: 'Monaco', years: '2015-2017', appearances: 60, goals: 27 },
-          { team: 'Paris Saint-Germain', years: '2017-2024', appearances: 308, goals: 256 },
-          { team: 'Real Madrid', years: '2024-', appearances: 48, goals: 44 }
-        ],
-        latestTransfer: {
-          fromTeam: 'Paris Saint-Germain',
-          toTeam: 'Real Madrid',
-          date: '2024-07-01',
-          fee: 'Free Transfer'
-        }
-      };
-    }
-    if (player.name === 'Erling Haaland') {
-      return {
-        ...player,
-        preferredPosition: 'Center Forward',
-        preferredFoot: 'Left',
-        careerTimeline: [
-          { team: 'Molde', years: '2017-2019', appearances: 50, goals: 20 },
-          { team: 'Red Bull Salzburg', years: '2019-2020', appearances: 27, goals: 29 },
-          { team: 'Borussia Dortmund', years: '2020-2022', appearances: 89, goals: 86 },
-          { team: 'Manchester City', years: '2022-', appearances: 105, goals: 98 }
-        ],
-        latestTransfer: {
-          fromTeam: 'Borussia Dortmund',
-          toTeam: 'Manchester City',
-          date: '2022-07-01',
-          fee: '€60M'
-        }
-      };
-    }
-    if (player.name === 'Vinícius Júnior') {
-      return {
-        ...player,
-        preferredPosition: 'Left Winger',
-        preferredFoot: 'Right',
-        careerTimeline: [
-          { team: 'Flamengo', years: '2017-2018', appearances: 50, goals: 11 },
-          { team: 'Real Madrid', years: '2018-', appearances: 245, goals: 72 }
-        ],
-        latestTransfer: {
-          fromTeam: 'Flamengo',
-          toTeam: 'Real Madrid',
-          date: '2018-07-12',
-          fee: '€45M'
-        }
-      };
-    }
-    return player;
-  };
-
-  // ENHANCEMENT: Add team summary and IFFHS rankings
-  const enhanceTeamData = (team: Team): Team => {
-    if (team.name === 'Real Madrid') {
-      return {
-        ...team,
-        summary: 'Real Madrid Club de Fútbol is the most successful club in European football history with a record 14 UEFA Champions League titles. Founded in 1902, they are known for their attacking style and Galácticos policy.',
-        iffhsRanking: { world: 1, continent: 1, year: 2025, points: 412 },
-        achievements: [
-          '14 UEFA Champions League titles',
-          '35 La Liga titles',
-          '20 Copa del Rey'
-        ]
-      };
-    }
-    if (team.name === 'Manchester City') {
-      return {
-        ...team,
-        summary: 'Manchester City has become one of England\'s dominant forces since 2008, winning their first UEFA Champions League title in 2023 as part of a historic Treble under Pep Guardiola.',
-        iffhsRanking: { world: 2, continent: 1, year: 2025, points: 398 },
-        achievements: [
-          '1 UEFA Champions League title',
-          '8 Premier League titles',
-          '7 FA Cups'
-        ]
-      };
-    }
-    if (team.name === 'Argentina') {
-      return {
-        ...team,
-        summary: 'The Argentina national team are the current world champions, having won the 2022 FIFA World Cup. Known for their technical ability and passionate play.',
-        iffhsRanking: { world: 1, continent: 1, year: 2025, points: 480 },
-        achievements: [
-          '3 FIFA World Cup titles (1978, 1986, 2022)',
-          '15 Copa América titles'
-        ]
-      };
-    }
-    if (team.name === 'Brazil') {
-      return {
-        ...team,
-        summary: 'Brazil is the most successful national team in FIFA World Cup history with five titles. Renowned for their beautiful, attacking style of play (jogo bonito).',
-        iffhsRanking: { world: 3, continent: 2, year: 2025, points: 465 },
-        achievements: [
-          '5 FIFA World Cup titles (1958, 1962, 1970, 1994, 2002)',
-          '9 Copa América titles'
-        ]
-      };
-    }
-    return team;
-  };
-
   // Main search function
-  const handleSearchWithCache = async (query: string, forceFresh: boolean = false, isAutoSearch = false) => {
+  const handleSearchWithCache = async (query: string, forceFresh: boolean = false, teamMode?: boolean) => {
     if (!query.trim()) return;
     
     setLoading(true);
@@ -301,34 +157,31 @@ export default function HomePage() {
     setSearchResults(null);
     
     try {
-      const isTeamSearch = activeTab === 'team';
+      // teamMode is passed explicitly when the tab is switched in the same click (state is not updated yet)
+      const isTeamSearch = teamMode ?? activeTab === 'team';
       
       console.log(`🔍 Searching: "${query}" as ${isTeamSearch ? 'TEAM' : 'PLAYER'}`);
       
       let result = null;
       
       if (!forceFresh) {
-        result = getCachedResult(query);
+        result = getCachedResult(query, isTeamSearch);
       }
       
       if (!result) {
         result = await searchWithGROQ(query, language, forceFresh, isTeamSearch);
         if (result && !result.error) {
-          setCachedResult(query, result);
+          setCachedResult(query, result, isTeamSearch);
         }
       }
       
       if (result.error) {
         setSearchError(result.error);
       } else {
-        // ENHANCEMENT: Add enhanced data to players and teams
-        const enhancedPlayers = result.players ? result.players.map(enhancePlayerData) : [];
-        const enhancedTeams = result.teams ? result.teams.map(enhanceTeamData) : [];
-        
         setSearchResults({
           ...result,
-          players: enhancedPlayers,
-          teams: enhancedTeams
+          players: result.players || [],
+          teams: result.teams || []
         });
         setLastRefreshed(new Date());
       }
@@ -367,9 +220,9 @@ export default function HomePage() {
 
   const handleExampleSearch = (term: string) => {
     setSearchQuery(term);
-    const isTeam = detectTeamSearch(term);
-    if (isTeam) setActiveTab('team');
-    handleSearchWithCache(term);
+    const isTeam = activeTab === 'team' || detectTeamSearch(term);
+    setActiveTab(isTeam ? 'team' : 'player');
+    handleSearchWithCache(term, false, isTeam);
   };
 
   const exampleSearches = {
@@ -612,7 +465,7 @@ export default function HomePage() {
                   <h3 className="text-lg font-bold text-gray-800">Verified Data Sources</h3>
                   <p className="text-gray-600 mt-1">
                     We prioritize verified sources (SportsDB, Wikipedia) before using AI. 
-                    This ensures accurate and up-to-date information for the 2025/2026 season.
+                    AI fills in profiles and summaries where the data APIs have gaps.
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2">
                     <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">SportsDB</span>
@@ -631,7 +484,7 @@ export default function HomePage() {
               ⚽ <span className="font-medium">FutbolAI - Your football analytics companion</span>
             </p>
             <p className="text-gray-400">
-              Powered by verified data sources and AI analysis • 2025/2026 Season
+              Powered by verified data sources and AI analysis
             </p>
           </div>
         </div>
