@@ -1,0 +1,2702 @@
+From 12d6fc8c7764144f0bb353ef55b69ce59f36ab13 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 14:55:36 +0100
+Subject: [PATCH] Fix broken AI search: free Groq model, server-side key, fewer
+ calls
+
+- Groq retired llama-3.3-70b-versatile on 2026-08-16; every AI call was failing
+- New /api/ai route (lib/llm.ts): Groq free tier, openai/gpt-oss-120b with
+  openai/gpt-oss-20b fallback; key is server-only (GROQ_API_KEY)
+- One AI call per search (identify + profile), CDN + memory caching, rate limit
+- Remove stale hard-coded player/team data from app/page.tsx
+- Fix team examples being searched as players (stale tab state)
+- Football Data lookup no longer skipped when key is server-only; 500 teams
+- Highlights page: call the existing football-proxy route (was a 404 route)
+- check-env no longer exposes key prefixes; remove dead files and groq-sdk
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ .env.example                         |  24 +-
+ app/api/ai/route.ts                  | 228 +++++++++
+ app/api/search/route.ts              |  87 ----
+ app/highlights/page.tsx              |   2 +-
+ app/page.tsx                         | 199 +-------
+ components/EnhancedSearchResults.tsx |  16 +-
+ components/TeamDetailsPanel.tsx      |   2 +-
+ lib/llm.ts                           | 152 ++++++
+ package-lock.json                    | 221 +--------
+ package.json                         |   3 +-
+ pages/api/check-env.ts               |  42 +-
+ services/aiMatchGenerator.ts         |  54 ---
+ services/groqService.ts              | 678 +++++++++++----------------
+ services/liveMatchesService.ts       |  54 ---
+ services/matchesService.ts           |  84 +---
+ services/transferService.ts          | 273 -----------
+ 16 files changed, 725 insertions(+), 1394 deletions(-)
+ create mode 100644 app/api/ai/route.ts
+ delete mode 100644 app/api/search/route.ts
+ create mode 100644 lib/llm.ts
+ delete mode 100644 services/aiMatchGenerator.ts
+ delete mode 100644 services/liveMatchesService.ts
+ delete mode 100644 services/transferService.ts
+
+diff --git a/.env.example b/.env.example
+index f374672..1e2c75e 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,5 +1,19 @@
+-echo "GROQ_API_KEY=" > .env.example
+-echo "NEXT_PUBLIC_APP_URL=http://localhost:3000" >> .env.example
+-git add .env.example
+-git commit -m "Add environment example"
+-git push
+\ No newline at end of file
++# --- Server-only secrets (Vercel > Project > Settings > Environment Variables) ---
++# Free Groq key from https://console.groq.com/keys (no credit card needed).
++# Must NOT start with NEXT_PUBLIC_ or it will be exposed in the browser.
++GROQ_API_KEY=
++# Optional model overrides (defaults shown)
++# GROQ_MODEL=openai/gpt-oss-120b
++# GROQ_FALLBACK_MODEL=openai/gpt-oss-20b
++
++# Optional, paid: Claude is only used if this is set (after Groq)
++# ANTHROPIC_API_KEY=
++
++FOOTBALL_DATA_API_KEY=
++
++# --- Public (visible in the browser) ---
++NEXT_PUBLIC_BSD_API_KEY=
++NEXT_PUBLIC_YOUTUBE_API_KEY=
++NEXT_PUBLIC_APP_URL=http://localhost:3000
++
++# NEXT_PUBLIC_GROQ_API_KEY is no longer used: delete it from Vercel and revoke that key.
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+new file mode 100644
+index 0000000..98b1e25
+--- /dev/null
++++ b/app/api/ai/route.ts
+@@ -0,0 +1,228 @@
++// app/api/ai/route.ts — the ONLY place the site talks to an AI model (Groq free tier by default).
++//
++// Token-saving design:
++//  1. One AI call per search ("lookup" classifies the query AND returns the data).
++//  2. GET requests with Cache-Control: s-maxage, so Vercel's CDN serves repeat
++//     searches (from any visitor) without calling the AI again.
++//  3. A small in-memory cache per serverless instance as a second layer.
++//  4. Hard caps: short queries only, small max_tokens, best-effort rate limiting.
++//
++// Tasks:
++//   /api/ai?task=lookup&q=messi&mode=player&lang=en
++//   /api/ai?task=squad&team=Real%20Madrid&type=club&lang=en
++//   /api/ai?task=fact&lang=en&day=2026-12-08
++
++import { NextRequest, NextResponse } from 'next/server';
++import { llmJSON } from '@/lib/llm';
++
++export const runtime = 'nodejs';
++
++const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
++const MEMORY_TTL = 24 * 60 * 60 * 1000;
++const MEMORY_MAX = 500;
++const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
++
++const memory = new Map<string, { data: unknown; ts: number }>();
++const hits = new Map<string, number[]>();
++
++function today(): string {
++  return new Date().toISOString().slice(0, 10);
++}
++
++function langName(lang: string) {
++  return lang === 'es' ? 'Spanish' : 'English';
++}
++
++function clean(s: string | null, max = 80): string {
++  return (s || '').replace(/[\u0000-\u001f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
++}
++
++function rateLimited(ip: string): boolean {
++  const now = Date.now();
++  const recent = (hits.get(ip) || []).filter((t) => now - t < 60_000);
++  recent.push(now);
++  hits.set(ip, recent);
++  if (hits.size > 5000) hits.clear();
++  return recent.length > RATE_LIMIT_PER_MIN;
++}
++
++function remember(key: string, data: unknown) {
++  if (memory.size >= MEMORY_MAX) {
++    const oldest = memory.keys().next().value;
++    if (oldest !== undefined) memory.delete(oldest);
++  }
++  memory.set(key, { data, ts: Date.now() });
++}
++
++// ---------------------------------------------------------------------------
++// Schemas (kept compact: every property costs input tokens on every call)
++// ---------------------------------------------------------------------------
++
++const str = { type: 'string' };
++const num = { type: 'integer', description: 'Omit if unknown' };
++const strList = { type: 'array', items: str };
++
++const LOOKUP_SCHEMA = {
++  type: 'object',
++  properties: {
++    kind: { type: 'string', enum: ['player', 'club', 'national', 'unknown'] },
++    name: { ...str, description: 'Corrected official name' },
++    country: str,
++    confidence: { type: 'integer', description: '0-100' },
++    player: {
++      type: 'object',
++      description: 'Only when kind=player',
++      properties: {
++        position: str,
++        preferredPosition: str,
++        preferredFoot: { type: 'string', enum: ['Left', 'Right', 'Both', 'Unknown'] },
++        currentTeam: str,
++        birthDate: { ...str, description: 'YYYY-MM-DD' },
++        nationality: str,
++        careerGoals: num,
++        careerAssists: num,
++        internationalAppearances: num,
++        internationalGoals: num,
++        majorAchievements: strList,
++        careerSummary: { ...str, description: '2-3 sentences' },
++        careerTimeline: {
++          type: 'array',
++          items: { type: 'object', properties: { team: str, years: str }, required: ['team', 'years'] },
++        },
++        latestTransfer: {
++          type: 'object',
++          properties: { fromTeam: str, toTeam: str, date: str, fee: str },
++        },
++      },
++      required: ['position', 'currentTeam', 'nationality', 'careerSummary'],
++    },
++    team: {
++      type: 'object',
++      description: 'Only when kind=club or national',
++      properties: {
++        coach: str,
++        stadium: str,
++        foundedYear: num,
++        summary: { ...str, description: '2-3 sentences' },
++        worldCup: { ...strList, description: 'World Cup titles with years (national teams)' },
++        continental: strList,
++        domestic: strList,
++        international: strList,
++      },
++      required: ['coach', 'summary'],
++    },
++  },
++  required: ['kind', 'name', 'confidence'],
++};
++
++const SQUAD_SCHEMA = {
++  type: 'object',
++  properties: {
++    players: {
++      type: 'array',
++      items: {
++        type: 'object',
++        properties: { name: str, position: str, nationality: str, age: num },
++        required: ['name', 'position'],
++      },
++    },
++  },
++  required: ['players'],
++};
++
++const FACT_SCHEMA = {
++  type: 'object',
++  properties: {
++    fact: { ...str, description: 'Under 200 characters, plain text' },
++    category: { type: 'string', enum: ['history', 'records', 'players', 'competitions', 'stadia', 'tactics'] },
++  },
++  required: ['fact', 'category'],
++};
++
++const BASE_RULES = (lang: string) =>
++  `You are a precise football (soccer) database. Today is ${today()}. ` +
++  `Use your most recent knowledge; if something may have changed after your training data, omit the field or use "Unknown" rather than guess. ` +
++  `Never invent statistics: omit a number when unsure. Write free-text fields in ${langName(lang)}; keep proper names in their usual form.`;
++
++// ---------------------------------------------------------------------------
++
++export async function GET(req: NextRequest) {
++  const p = req.nextUrl.searchParams;
++  const task = p.get('task');
++  const lang = p.get('lang') === 'es' ? 'es' : 'en';
++
++  let key = '';
++  let run: () => Promise<{ data: unknown; error?: string }>;
++
++  if (task === 'lookup') {
++    const q = clean(p.get('q')).toLowerCase();
++    const mode = p.get('mode') === 'team' ? 'team' : p.get('mode') === 'player' ? 'player' : 'auto';
++    if (q.length < 2) return NextResponse.json({ error: 'Query too short' }, { status: 400 });
++    key = `lookup|${q}|${mode}|${lang}`;
++    run = () =>
++      llmJSON({
++        system:
++          BASE_RULES(lang) +
++          ` Identify the football player, club or national team the user means, fixing typos and nicknames ` +
++          `(e.g. "barca" = FC Barcelona, "vini" = Vinícius Júnior). For ambiguous names choose the most famous. ` +
++          `Fill "player" only for players and "team" only for clubs/national teams. ` +
++          `If it is not football-related, return kind "unknown".`,
++        user: `Query: "${q}"` + (mode !== 'auto' ? ` (the user is searching for a ${mode})` : ''),
++        toolName: 'football_entity',
++        toolDescription: 'Return the identified football entity and its key data.',
++        schema: LOOKUP_SCHEMA,
++        maxTokens: 1500,
++      });
++  } else if (task === 'squad') {
++    const team = clean(p.get('team'));
++    const type = p.get('type') === 'national' ? 'national team' : 'club';
++    if (team.length < 2) return NextResponse.json({ error: 'Team required' }, { status: 400 });
++    key = `squad|${team.toLowerCase()}|${type}|${lang}`;
++    run = () =>
++      llmJSON({
++        system: BASE_RULES(lang) + ' Return only real players. Omit anyone you are unsure about.',
++        user: `Current squad of ${team} (${type}): up to 23 players.`,
++        toolName: 'squad',
++        toolDescription: 'Return the current squad.',
++        schema: SQUAD_SCHEMA,
++        maxTokens: 2000,
++      });
++  } else if (task === 'fact') {
++    const day = clean(p.get('day'), 10) || today();
++    key = `fact|${day}|${lang}`;
++    run = () =>
++      llmJSON({
++        system: BASE_RULES(lang),
++        user: `Give one interesting, true football fact for ${day}. Vary the topic.`,
++        toolName: 'fun_fact',
++        toolDescription: 'Return a football fun fact.',
++        schema: FACT_SCHEMA,
++        maxTokens: 500,
++      });
++  } else {
++    return NextResponse.json({ error: 'Unknown task' }, { status: 400 });
++  }
++
++  // Layer 2: per-instance memory cache
++  const cached = memory.get(key);
++  if (cached && Date.now() - cached.ts < MEMORY_TTL) {
++    return NextResponse.json({ data: cached.data, cached: true }, { headers: { 'Cache-Control': CDN_CACHE } });
++  }
++
++  const ip = (req.headers.get('x-forwarded-for') || 'unknown').split(',')[0].trim();
++  if (rateLimited(ip)) {
++    return NextResponse.json({ error: 'Too many searches, please wait a minute.' }, { status: 429 });
++  }
++
++  const result = await run();
++  if (!result.data) {
++    // Do not let the CDN cache failures (e.g. free quota used up)
++    return NextResponse.json(
++      { error: result.error || 'No result' },
++      { status: 502, headers: { 'Cache-Control': 'no-store' } }
++    );
++  }
++
++  remember(key, result.data);
++  return NextResponse.json({ data: result.data }, { headers: { 'Cache-Control': CDN_CACHE } });
++}
+diff --git a/app/api/search/route.ts b/app/api/search/route.ts
+deleted file mode 100644
+index 3601bdb..0000000
+--- a/app/api/search/route.ts
++++ /dev/null
+@@ -1,87 +0,0 @@
+-import { NextResponse } from 'next/server';
+-import { Groq } from 'groq-sdk';
+-
+-const groqApiKey = process.env.GROQ_API_KEY;
+-const groqClient = groqApiKey ? new Groq({ apiKey: groqApiKey }) : null;
+-
+-export async function POST(request: Request) {
+-  try {
+-    const { query } = await request.json();
+-    
+-    if (!query || query.trim() === '') {
+-      return NextResponse.json(
+-        { success: false, error: 'Search query is required' },
+-        { status: 400 }
+-      );
+-    }
+-
+-    console.log('[Search API] Processing query:', query);
+-
+-    if (!groqClient) {
+-      console.error('[Search API] GROQ client not configured');
+-      return NextResponse.json({
+-        success: false,
+-        error: 'GROQ API not configured',
+-        data: {
+-          title: "Configuration Error",
+-          summary: "GROQ API key is not configured. Check your .env.local file.",
+-          source: "System"
+-        }
+-      }, { status: 500 });
+-    }
+-
+-    console.log('[Search API] Calling GROQ API...');
+-    
+-    const completion = await groqClient.chat.completions.create({
+-      messages: [
+-        {
+-          role: "system",
+-          content: `You are a football expert. Provide accurate information about football.
+-          Format response as JSON with: title, summary, stats (array), achievements (array), currentStatus, source.`
+-        },
+-        {
+-          role: "user",
+-          content: `Provide information about: "${query}"
+-          
+-          Return valid JSON only.`
+-        }
+-      ],
+-      model: "llama-3.3-70b-versatile",
+-      temperature: 0.3,
+-      max_tokens: 1500,
+-      response_format: { type: "json_object" }
+-    });
+-
+-    const content = completion.choices[0].message.content;
+-    console.log('[Search API] GROQ response:', content?.substring(0, 200));
+-    
+-    let parsedData;
+-    try {
+-      parsedData = JSON.parse(content || '{}');
+-    } catch (parseError) {
+-      console.error('[Search API] JSON parse error:', parseError);
+-      parsedData = {
+-        title: `Search: ${query}`,
+-        summary: content || "No response received",
+-        source: "GROQ AI (llama-3.3-70b-versatile)"
+-      };
+-    }
+-    
+-    return NextResponse.json({
+-      success: true,
+-      data: parsedData
+-    });
+-
+-  } catch (error) {
+-    console.error('[Search API] Error:', error);
+-    return NextResponse.json({
+-      success: false,
+-      error: 'Failed to process search query',
+-      data: {
+-        title: "Error",
+-        summary: "Search service temporarily unavailable. Please try again.",
+-        source: "System"
+-      }
+-    }, { status: 500 });
+-  }
+-}
+\ No newline at end of file
+diff --git a/app/highlights/page.tsx b/app/highlights/page.tsx
+index 94408fd..026633c 100644
+--- a/app/highlights/page.tsx
++++ b/app/highlights/page.tsx
+@@ -203,7 +203,7 @@ export default function HighlightsPage() {
+             <div className="mt-3 flex justify-between items-center">
+               <span className="text-sm text-gray-400">{funFact.category}</span>
+               <span className="text-xs text-gray-500">
+-                {funFact._source === 'groq-ai' ? '🤖 AI Generated' : 
++                {funFact._source === 'ai' ? '🤖 AI Generated' : 
+                  funFact._source === 'static' ? '📚 Historical Fact' : '📊 Verified Fact'}
+               </span>
+             </div>
+diff --git a/app/page.tsx b/app/page.tsx
+index 9664a9b..f0e39cf 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -47,17 +47,23 @@ export default function HomePage() {
+     
+     // Team indicators
+     const indicators = ['fc', 'united', 'city', 'cf', 'afc', 'as', 'real', 'fcb', 'ac'];
+-    if (indicators.some(indicator => queryLower.includes(indicator))) return true;
++    // whole words only, so "Lucas" or "Isaac" don't count as teams
++    const words = queryLower.split(/\s+/);
++    if (indicators.some(indicator => words.includes(indicator))) return true;
+     
+     return false;
+   };
+ 
+   // Cache management
+-  const getCachedResult = (query: string): SearchResult | null => {
++  const CACHE_PREFIX = 'fai_v2_'; // v2 = new AI route; old cached entries are ignored
++  const cacheKeyFor = (query: string, team: boolean) =>
++    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
++
++  const getCachedResult = (query: string, team: boolean): SearchResult | null => {
+     try {
+       if (typeof window === 'undefined') return null;
+       
+-      const cacheKey = `search_cache_${query.toLowerCase()}_${language}`;
++      const cacheKey = cacheKeyFor(query, team);
+       const cached = localStorage.getItem(cacheKey);
+       if (!cached) return null;
+       
+@@ -76,11 +82,11 @@ export default function HomePage() {
+     }
+   };
+ 
+-  const setCachedResult = (query: string, data: SearchResult) => {
++  const setCachedResult = (query: string, data: SearchResult, team: boolean) => {
+     try {
+       if (typeof window === 'undefined') return;
+       
+-      const cacheKey = `search_cache_${query.toLowerCase()}_${language}`;
++      const cacheKey = cacheKeyFor(query, team);
+       const cacheItem = {
+         data,
+         timestamp: Date.now(),
+@@ -99,7 +105,7 @@ export default function HomePage() {
+       const keysToRemove: string[] = [];
+       for (let i = 0; i < localStorage.length; i++) {
+         const key = localStorage.key(i);
+-        if (key?.startsWith('search_cache_')) {
++        if (key?.startsWith('search_cache_') || key?.startsWith(CACHE_PREFIX)) {
+           keysToRemove.push(key);
+         }
+       }
+@@ -131,169 +137,19 @@ export default function HomePage() {
+       if (now - lastSearchTimeRef.current > 2000) {
+         setSearchQuery(searchParam);
+         const isTeam = detectTeamSearch(searchParam);
+-        if (isTeam) setActiveTab('team');
++        setActiveTab(isTeam ? 'team' : 'player');
+         hasAutoSearchedRef.current = true;
+         lastSearchTimeRef.current = now;
+         
+         setTimeout(() => {
+-          handleSearchWithCache(searchParam, false, true);
++          handleSearchWithCache(searchParam, false, isTeam);
+         }, 300);
+       }
+     }
+   }, [searchParams]);
+ 
+-  // ENHANCEMENT: Add player career timeline data
+-  const enhancePlayerData = (player: Player): Player => {
+-    // Only add data for known players
+-    if (player.name === 'Lionel Messi') {
+-      return {
+-        ...player,
+-        preferredPosition: 'Right Winger / False 9',
+-        preferredFoot: 'Left',
+-        careerTimeline: [
+-          { team: 'Barcelona', years: '2004-2021', appearances: 778, goals: 672 },
+-          { team: 'Paris Saint-Germain', years: '2021-2023', appearances: 75, goals: 32 },
+-          { team: 'Inter Miami', years: '2023-', appearances: 34, goals: 28 }
+-        ],
+-        latestTransfer: {
+-          fromTeam: 'Paris Saint-Germain',
+-          toTeam: 'Inter Miami',
+-          date: '2023-07-15',
+-          fee: 'Free Transfer'
+-        }
+-      };
+-    }
+-    if (player.name === 'Cristiano Ronaldo') {
+-      return {
+-        ...player,
+-        preferredPosition: 'Left Winger / Striker',
+-        preferredFoot: 'Right',
+-        careerTimeline: [
+-          { team: 'Sporting CP', years: '2002-2003', appearances: 31, goals: 5 },
+-          { team: 'Manchester United', years: '2003-2009', appearances: 292, goals: 118 },
+-          { team: 'Real Madrid', years: '2009-2018', appearances: 438, goals: 450 },
+-          { team: 'Juventus', years: '2018-2021', appearances: 134, goals: 101 },
+-          { team: 'Manchester United', years: '2021-2022', appearances: 54, goals: 27 },
+-          { team: 'Al-Nassr', years: '2023-', appearances: 45, goals: 44 }
+-        ],
+-        latestTransfer: {
+-          fromTeam: 'Manchester United',
+-          toTeam: 'Al-Nassr',
+-          date: '2023-01-01',
+-          fee: 'Free Transfer'
+-        }
+-      };
+-    }
+-    if (player.name === 'Kylian Mbappé') {
+-      return {
+-        ...player,
+-        preferredPosition: 'Left Winger / Striker',
+-        preferredFoot: 'Right',
+-        careerTimeline: [
+-          { team: 'Monaco', years: '2015-2017', appearances: 60, goals: 27 },
+-          { team: 'Paris Saint-Germain', years: '2017-2024', appearances: 308, goals: 256 },
+-          { team: 'Real Madrid', years: '2024-', appearances: 48, goals: 44 }
+-        ],
+-        latestTransfer: {
+-          fromTeam: 'Paris Saint-Germain',
+-          toTeam: 'Real Madrid',
+-          date: '2024-07-01',
+-          fee: 'Free Transfer'
+-        }
+-      };
+-    }
+-    if (player.name === 'Erling Haaland') {
+-      return {
+-        ...player,
+-        preferredPosition: 'Center Forward',
+-        preferredFoot: 'Left',
+-        careerTimeline: [
+-          { team: 'Molde', years: '2017-2019', appearances: 50, goals: 20 },
+-          { team: 'Red Bull Salzburg', years: '2019-2020', appearances: 27, goals: 29 },
+-          { team: 'Borussia Dortmund', years: '2020-2022', appearances: 89, goals: 86 },
+-          { team: 'Manchester City', years: '2022-', appearances: 105, goals: 98 }
+-        ],
+-        latestTransfer: {
+-          fromTeam: 'Borussia Dortmund',
+-          toTeam: 'Manchester City',
+-          date: '2022-07-01',
+-          fee: '€60M'
+-        }
+-      };
+-    }
+-    if (player.name === 'Vinícius Júnior') {
+-      return {
+-        ...player,
+-        preferredPosition: 'Left Winger',
+-        preferredFoot: 'Right',
+-        careerTimeline: [
+-          { team: 'Flamengo', years: '2017-2018', appearances: 50, goals: 11 },
+-          { team: 'Real Madrid', years: '2018-', appearances: 245, goals: 72 }
+-        ],
+-        latestTransfer: {
+-          fromTeam: 'Flamengo',
+-          toTeam: 'Real Madrid',
+-          date: '2018-07-12',
+-          fee: '€45M'
+-        }
+-      };
+-    }
+-    return player;
+-  };
+-
+-  // ENHANCEMENT: Add team summary and IFFHS rankings
+-  const enhanceTeamData = (team: Team): Team => {
+-    if (team.name === 'Real Madrid') {
+-      return {
+-        ...team,
+-        summary: 'Real Madrid Club de Fútbol is the most successful club in European football history with a record 14 UEFA Champions League titles. Founded in 1902, they are known for their attacking style and Galácticos policy.',
+-        iffhsRanking: { world: 1, continent: 1, year: 2025, points: 412 },
+-        achievements: [
+-          '14 UEFA Champions League titles',
+-          '35 La Liga titles',
+-          '20 Copa del Rey'
+-        ]
+-      };
+-    }
+-    if (team.name === 'Manchester City') {
+-      return {
+-        ...team,
+-        summary: 'Manchester City has become one of England\'s dominant forces since 2008, winning their first UEFA Champions League title in 2023 as part of a historic Treble under Pep Guardiola.',
+-        iffhsRanking: { world: 2, continent: 1, year: 2025, points: 398 },
+-        achievements: [
+-          '1 UEFA Champions League title',
+-          '8 Premier League titles',
+-          '7 FA Cups'
+-        ]
+-      };
+-    }
+-    if (team.name === 'Argentina') {
+-      return {
+-        ...team,
+-        summary: 'The Argentina national team are the current world champions, having won the 2022 FIFA World Cup. Known for their technical ability and passionate play.',
+-        iffhsRanking: { world: 1, continent: 1, year: 2025, points: 480 },
+-        achievements: [
+-          '3 FIFA World Cup titles (1978, 1986, 2022)',
+-          '15 Copa América titles'
+-        ]
+-      };
+-    }
+-    if (team.name === 'Brazil') {
+-      return {
+-        ...team,
+-        summary: 'Brazil is the most successful national team in FIFA World Cup history with five titles. Renowned for their beautiful, attacking style of play (jogo bonito).',
+-        iffhsRanking: { world: 3, continent: 2, year: 2025, points: 465 },
+-        achievements: [
+-          '5 FIFA World Cup titles (1958, 1962, 1970, 1994, 2002)',
+-          '9 Copa América titles'
+-        ]
+-      };
+-    }
+-    return team;
+-  };
+-
+   // Main search function
+-  const handleSearchWithCache = async (query: string, forceFresh: boolean = false, isAutoSearch = false) => {
++  const handleSearchWithCache = async (query: string, forceFresh: boolean = false, teamMode?: boolean) => {
+     if (!query.trim()) return;
+     
+     setLoading(true);
+@@ -301,34 +157,31 @@ export default function HomePage() {
+     setSearchResults(null);
+     
+     try {
+-      const isTeamSearch = activeTab === 'team';
++      // teamMode is passed explicitly when the tab is switched in the same click (state is not updated yet)
++      const isTeamSearch = teamMode ?? activeTab === 'team';
+       
+       console.log(`🔍 Searching: "${query}" as ${isTeamSearch ? 'TEAM' : 'PLAYER'}`);
+       
+       let result = null;
+       
+       if (!forceFresh) {
+-        result = getCachedResult(query);
++        result = getCachedResult(query, isTeamSearch);
+       }
+       
+       if (!result) {
+         result = await searchWithGROQ(query, language, forceFresh, isTeamSearch);
+         if (result && !result.error) {
+-          setCachedResult(query, result);
++          setCachedResult(query, result, isTeamSearch);
+         }
+       }
+       
+       if (result.error) {
+         setSearchError(result.error);
+       } else {
+-        // ENHANCEMENT: Add enhanced data to players and teams
+-        const enhancedPlayers = result.players ? result.players.map(enhancePlayerData) : [];
+-        const enhancedTeams = result.teams ? result.teams.map(enhanceTeamData) : [];
+-        
+         setSearchResults({
+           ...result,
+-          players: enhancedPlayers,
+-          teams: enhancedTeams
++          players: result.players || [],
++          teams: result.teams || []
+         });
+         setLastRefreshed(new Date());
+       }
+@@ -367,9 +220,9 @@ export default function HomePage() {
+ 
+   const handleExampleSearch = (term: string) => {
+     setSearchQuery(term);
+-    const isTeam = detectTeamSearch(term);
+-    if (isTeam) setActiveTab('team');
+-    handleSearchWithCache(term);
++    const isTeam = activeTab === 'team' || detectTeamSearch(term);
++    setActiveTab(isTeam ? 'team' : 'player');
++    handleSearchWithCache(term, false, isTeam);
+   };
+ 
+   const exampleSearches = {
+@@ -612,7 +465,7 @@ export default function HomePage() {
+                   <h3 className="text-lg font-bold text-gray-800">Verified Data Sources</h3>
+                   <p className="text-gray-600 mt-1">
+                     We prioritize verified sources (SportsDB, Wikipedia) before using AI. 
+-                    This ensures accurate and up-to-date information for the 2025/2026 season.
++                    AI fills in profiles and summaries where the data APIs have gaps.
+                   </p>
+                   <div className="mt-3 flex flex-wrap gap-2">
+                     <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">SportsDB</span>
+@@ -631,7 +484,7 @@ export default function HomePage() {
+               ⚽ <span className="font-medium">FutbolAI - Your football analytics companion</span>
+             </p>
+             <p className="text-gray-400">
+-              Powered by verified data sources and AI analysis • 2025/2026 Season
++              Powered by verified data sources and AI analysis
+             </p>
+           </div>
+         </div>
+diff --git a/components/EnhancedSearchResults.tsx b/components/EnhancedSearchResults.tsx
+index 55594d3..527dde2 100644
+--- a/components/EnhancedSearchResults.tsx
++++ b/components/EnhancedSearchResults.tsx
+@@ -127,7 +127,7 @@ export default function EnhancedSearchResults({
+   // Safely handle props
+   const safePlayers = Array.isArray(players) ? players : [];
+   const safeTeams = Array.isArray(teams) ? teams : [];
+-  const safeYoutubeQuery = youtubeQuery || `${searchTerm} football highlights 2025`;
++  const safeYoutubeQuery = youtubeQuery || `${searchTerm} football highlights ${new Date().getFullYear()}`;
+ 
+   // CASCADING MANAGER LOOKUP - Priority order:
+   // 1. From players array (TheSportsDB)
+@@ -331,14 +331,15 @@ export default function EnhancedSearchResults({
+     };
+ 
+     // Apply enhancements if available
++    // Prefer the live AI data on the player; the table above is only a fallback.
+     const enhancement = playerEnhancements[player.name];
+     if (enhancement) {
+-      Object.assign(enriched, enhancement);
+-    } else {
+-      // Default enhancements based on position
+-      enriched.preferredPosition = player.position || 'Unknown';
+-      enriched.preferredFoot = 'Right'; // Default
++      for (const [k, v] of Object.entries(enhancement)) {
++        if ((enriched as any)[k] === undefined) (enriched as any)[k] = v;
++      }
+     }
++    if (!enriched.preferredPosition) enriched.preferredPosition = player.position || undefined;
++    // No guessed preferred foot: only show it when we actually know it.
+ 
+     return enriched;
+   };
+@@ -524,6 +525,9 @@ export default function EnhancedSearchResults({
+                             {` Currently managed by ${managerName}.`}
+                             {team.stadium && ` Home matches are played at ${team.stadium}.`}
+                           </p>
++                          {team.summary && (
++                            <p className="text-gray-700 leading-relaxed mt-3">{team.summary}</p>
++                          )}
+                           
+                           {/* Achievement Summary */}
+                           {Object.values(achievements).flat().length > 0 && (
+diff --git a/components/TeamDetailsPanel.tsx b/components/TeamDetailsPanel.tsx
+index bd52780..0fa1789 100644
+--- a/components/TeamDetailsPanel.tsx
++++ b/components/TeamDetailsPanel.tsx
+@@ -454,7 +454,7 @@ export default function TeamDetailsPanel() {
+           </p>
+           <div className="mt-4 p-4 bg-gradient-to-r from-blue-50 to-green-50 rounded-lg border border-blue-200 max-w-md mx-auto">
+             <p className="text-sm text-gray-600">
+-              <span className="font-medium">Note:</span> We are using Groq AI + Wikipedia to fetch the latest squad data.
++              <span className="font-medium">Note:</span> Squad data comes from football data APIs, with AI filling gaps.
+             </p>
+           </div>
+         </div>
+diff --git a/lib/llm.ts b/lib/llm.ts
+new file mode 100644
+index 0000000..b578d41
+--- /dev/null
++++ b/lib/llm.ts
+@@ -0,0 +1,152 @@
++// lib/llm.ts — SERVER-SIDE ONLY. Never import this from a 'use client' file.
++//
++// Calls a free LLM and returns structured JSON (by forcing a single tool call).
++// Provider order, using whichever keys are set in Vercel:
++//   1. Groq free tier (GROQ_API_KEY): openai/gpt-oss-120b, then openai/gpt-oss-20b
++//      if the first model hits its daily/minute limit (each model has its own quota).
++//   2. Claude (ANTHROPIC_API_KEY) — optional, paid; only used if you ever set the key.
++// Plain fetch, no SDK.
++
++export interface LLMJSONOptions {
++  system: string;
++  user: string;
++  toolName: string;
++  toolDescription: string;
++  schema: Record<string, unknown>;
++  maxTokens: number;
++}
++
++export interface LLMJSONResult<T> {
++  data: T | null;
++  provider?: string;
++  error?: string;
++}
++
++const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
++const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
++
++function groqModels(): string[] {
++  const primary = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
++  const fallback = process.env.GROQ_FALLBACK_MODEL || 'openai/gpt-oss-20b';
++  return primary === fallback ? [primary] : [primary, fallback];
++}
++
++async function post(url: string, headers: Record<string, string>, body: unknown) {
++  const controller = new AbortController();
++  const timeout = setTimeout(() => controller.abort(), 25_000);
++  try {
++    return await fetch(url, {
++      method: 'POST',
++      signal: controller.signal,
++      headers: { 'content-type': 'application/json', ...headers },
++      body: JSON.stringify(body),
++    });
++  } finally {
++    clearTimeout(timeout);
++  }
++}
++
++function parseJSON(text: string | undefined | null): any {
++  if (!text) return null;
++  try {
++    return JSON.parse(text);
++  } catch {
++    const m = text.match(/\{[\s\S]*\}/);
++    if (!m) return null;
++    try {
++      return JSON.parse(m[0]);
++    } catch {
++      return null;
++    }
++  }
++}
++
++async function callGroq<T>(opts: LLMJSONOptions, model: string): Promise<{ data: T | null; status: number }> {
++  const res = await post(
++    GROQ_URL,
++    { authorization: `Bearer ${process.env.GROQ_API_KEY}` },
++    {
++      model,
++      max_tokens: opts.maxTokens,
++      // gpt-oss models "think" before answering; low effort keeps token use (and the free quota) small
++      ...(model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low' } : {}),
++      messages: [
++        { role: 'system', content: opts.system },
++        { role: 'user', content: opts.user },
++      ],
++      tools: [
++        {
++          type: 'function',
++          function: { name: opts.toolName, description: opts.toolDescription, parameters: opts.schema },
++        },
++      ],
++      tool_choice: { type: 'function', function: { name: opts.toolName } },
++    }
++  );
++
++  if (!res.ok) {
++    const body = await res.text();
++    console.error(`[LLM] Groq ${model} HTTP ${res.status}: ${body.slice(0, 300)}`);
++    return { data: null, status: res.status };
++  }
++
++  const json = await res.json();
++  const msg = json.choices?.[0]?.message;
++  const args = msg?.tool_calls?.[0]?.function?.arguments;
++  const data = parseJSON(args) ?? parseJSON(msg?.content);
++  if (json.usage) console.log(`[LLM] Groq ${model} ${opts.toolName}: ${json.usage.total_tokens} tokens`);
++  return { data: data as T | null, status: 200 };
++}
++
++async function callClaude<T>(opts: LLMJSONOptions): Promise<T | null> {
++  const res = await post(
++    ANTHROPIC_URL,
++    { 'x-api-key': process.env.ANTHROPIC_API_KEY as string, 'anthropic-version': '2023-06-01' },
++    {
++      model: process.env.CLAUDE_MODEL || 'claude-haiku-5-5',
++      max_tokens: opts.maxTokens,
++      system: opts.system,
++      tools: [{ name: opts.toolName, description: opts.toolDescription, input_schema: opts.schema }],
++      tool_choice: { type: 'tool', name: opts.toolName },
++      messages: [{ role: 'user', content: opts.user }],
++    }
++  );
++  if (!res.ok) {
++    console.error(`[LLM] Claude HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
++    return null;
++  }
++  const json = await res.json();
++  const block = (json.content || []).find((b: any) => b.type === 'tool_use');
++  return (block?.input as T) ?? null;
++}
++
++export async function llmJSON<T>(opts: LLMJSONOptions): Promise<LLMJSONResult<T>> {
++  if (!process.env.GROQ_API_KEY && !process.env.ANTHROPIC_API_KEY) {
++    return { data: null, error: 'No AI key set on the server (GROQ_API_KEY)' };
++  }
++
++  if (process.env.GROQ_API_KEY) {
++    for (const model of groqModels()) {
++      try {
++        const { data, status } = await callGroq<T>(opts, model);
++        if (data) return { data, provider: `groq:${model}` };
++        // 429 = this model's free quota is used up: try the next model.
++        // Other errors (bad output, 5xx): also worth one try on the next model.
++        if (status === 401 || status === 403) break; // bad key: other models won't help
++      } catch (err: any) {
++        console.error(`[LLM] Groq ${model} failed:`, err?.message || err);
++      }
++    }
++  }
++
++  if (process.env.ANTHROPIC_API_KEY) {
++    try {
++      const data = await callClaude<T>(opts);
++      if (data) return { data, provider: 'claude' };
++    } catch (err: any) {
++      console.error('[LLM] Claude failed:', err?.message || err);
++    }
++  }
++
++  return { data: null, error: 'AI providers unavailable or over their free limits' };
++}
+diff --git a/package-lock.json b/package-lock.json
+index 00dc09e..fea5574 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,7 +10,6 @@
+       "dependencies": {
+         "axios": "^1.6.0",
+         "date-fns": "^3.0.6",
+-        "groq-sdk": "^0.3.0",
+         "lucide-react": "^0.309.0",
+         "next": "14.0.4",
+         "react": "^18",
+@@ -255,19 +254,11 @@
+       "version": "20.19.27",
+       "resolved": "https://registry.npmjs.org/@types/node/-/node-20.19.27.tgz",
+       "integrity": "sha512-N2clP5pJhB2YnZJ3PIHFk5RkygRX5WO/5f0WC08tp0wd+sv0rsJk3MqWn3CbNmT2J505a5336jaQj4ph1AdMug==",
++      "dev": true,
+       "dependencies": {
+         "undici-types": "~6.21.0"
+       }
+     },
+-    "node_modules/@types/node-fetch": {
+-      "version": "2.6.13",
+-      "resolved": "https://registry.npmjs.org/@types/node-fetch/-/node-fetch-2.6.13.tgz",
+-      "integrity": "sha512-QGpRVpzSaUs30JBSGPjOg4Uveu384erbHBoT1zeONvyCfwQxIkUshLAOqN/k9EjGviPRmWTTe6aH2qySWKTVSw==",
+-      "dependencies": {
+-        "@types/node": "*",
+-        "form-data": "^4.0.4"
+-      }
+-    },
+     "node_modules/@types/prop-types": {
+       "version": "15.7.15",
+       "resolved": "https://registry.npmjs.org/@types/prop-types/-/prop-types-15.7.15.tgz",
+@@ -293,28 +284,6 @@
+         "@types/react": "^18.0.0"
+       }
+     },
+-    "node_modules/abort-controller": {
+-      "version": "3.0.0",
+-      "resolved": "https://registry.npmjs.org/abort-controller/-/abort-controller-3.0.0.tgz",
+-      "integrity": "sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==",
+-      "dependencies": {
+-        "event-target-shim": "^5.0.0"
+-      },
+-      "engines": {
+-        "node": ">=6.5"
+-      }
+-    },
+-    "node_modules/agentkeepalive": {
+-      "version": "4.6.0",
+-      "resolved": "https://registry.npmjs.org/agentkeepalive/-/agentkeepalive-4.6.0.tgz",
+-      "integrity": "sha512-kja8j7PjmncONqaTsB8fQ+wE2mSU2DJ9D4XKoJ5PFWIdRMa6SLSN1ff4mOr4jCbfRSsxR4keIiySJU0N9T5hIQ==",
+-      "dependencies": {
+-        "humanize-ms": "^1.2.1"
+-      },
+-      "engines": {
+-        "node": ">= 8.0.0"
+-      }
+-    },
+     "node_modules/any-promise": {
+       "version": "1.3.0",
+       "resolved": "https://registry.npmjs.org/any-promise/-/any-promise-1.3.0.tgz",
+@@ -388,11 +357,6 @@
+         "proxy-from-env": "^1.1.0"
+       }
+     },
+-    "node_modules/base-64": {
+-      "version": "0.1.0",
+-      "resolved": "https://registry.npmjs.org/base-64/-/base-64-0.1.0.tgz",
+-      "integrity": "sha512-Y5gU45svrR5tI2Vt/X9GPd3L0HNIKzGu202EjxrXMpuc2V2CiKgemAbUUsqYmZJvPtCXoUKjNZwBJzsNScUbXA=="
+-    },
+     "node_modules/baseline-browser-mapping": {
+       "version": "2.9.11",
+       "resolved": "https://registry.npmjs.org/baseline-browser-mapping/-/baseline-browser-mapping-2.9.11.tgz",
+@@ -507,14 +471,6 @@
+         }
+       ]
+     },
+-    "node_modules/charenc": {
+-      "version": "0.0.2",
+-      "resolved": "https://registry.npmjs.org/charenc/-/charenc-0.0.2.tgz",
+-      "integrity": "sha512-yrLQ/yVUFXkzg7EDQsPieE/53+0RlaWTs+wBrvW36cyilJ2SaDWfl4Yj7MtLTXleV9uEKefbAGUPv2/iWSooRA==",
+-      "engines": {
+-        "node": "*"
+-      }
+-    },
+     "node_modules/chokidar": {
+       "version": "3.6.0",
+       "resolved": "https://registry.npmjs.org/chokidar/-/chokidar-3.6.0.tgz",
+@@ -573,14 +529,6 @@
+         "node": ">= 6"
+       }
+     },
+-    "node_modules/crypt": {
+-      "version": "0.0.2",
+-      "resolved": "https://registry.npmjs.org/crypt/-/crypt-0.0.2.tgz",
+-      "integrity": "sha512-mCxBlsHFYh9C+HVpiEacem8FEBnMXgU9gy4zmNC+SXAZNB/1idgp/aulFJ4FgCi7GPEVbfyng092GqL2k2rmow==",
+-      "engines": {
+-        "node": "*"
+-      }
+-    },
+     "node_modules/cssesc": {
+       "version": "3.0.0",
+       "resolved": "https://registry.npmjs.org/cssesc/-/cssesc-3.0.0.tgz",
+@@ -620,15 +568,6 @@
+       "resolved": "https://registry.npmjs.org/didyoumean/-/didyoumean-1.2.2.tgz",
+       "integrity": "sha512-gxtyfqMg7GKyhQmb056K7M3xszy/myH8w+B4RT+QXBQsvAOdc3XymqDDPHx1BgPgsdAA5SIifona89YtRATDzw=="
+     },
+-    "node_modules/digest-fetch": {
+-      "version": "1.3.0",
+-      "resolved": "https://registry.npmjs.org/digest-fetch/-/digest-fetch-1.3.0.tgz",
+-      "integrity": "sha512-CGJuv6iKNM7QyZlM2T3sPAdZWd/p9zQiRNS9G+9COUCwzWFTs0Xp8NF5iePx7wtvhDykReiRRrSeNb4oMmB8lA==",
+-      "dependencies": {
+-        "base-64": "^0.1.0",
+-        "md5": "^2.3.0"
+-      }
+-    },
+     "node_modules/dlv": {
+       "version": "1.1.3",
+       "resolved": "https://registry.npmjs.org/dlv/-/dlv-1.1.3.tgz",
+@@ -703,14 +642,6 @@
+         "node": ">=6"
+       }
+     },
+-    "node_modules/event-target-shim": {
+-      "version": "5.0.1",
+-      "resolved": "https://registry.npmjs.org/event-target-shim/-/event-target-shim-5.0.1.tgz",
+-      "integrity": "sha512-i/2XbnSz/uxRCU6+NdVJgKWDTM427+MqYbkQzD321DuCQJUqOuJKIA0IM2+W2xtYHdKOmZ4dR6fExsd4SXL+WQ==",
+-      "engines": {
+-        "node": ">=6"
+-      }
+-    },
+     "node_modules/fast-glob": {
+       "version": "3.3.3",
+       "resolved": "https://registry.npmjs.org/fast-glob/-/fast-glob-3.3.3.tgz",
+@@ -806,31 +737,6 @@
+         "node": ">= 6"
+       }
+     },
+-    "node_modules/form-data-encoder": {
+-      "version": "1.7.2",
+-      "resolved": "https://registry.npmjs.org/form-data-encoder/-/form-data-encoder-1.7.2.tgz",
+-      "integrity": "sha512-qfqtYan3rxrnCk1VYaA4H+Ms9xdpPqvLZa6xmMgFvhO32x7/3J/ExcTd6qpxM0vH2GdMI+poehyBZvqfMTto8A=="
+-    },
+-    "node_modules/formdata-node": {
+-      "version": "4.4.1",
+-      "resolved": "https://registry.npmjs.org/formdata-node/-/formdata-node-4.4.1.tgz",
+-      "integrity": "sha512-0iirZp3uVDjVGt9p49aTaqjk84TrglENEDuqfdlZQ1roC9CWlPk6Avf8EEnZNcAqPonwkG35x4n3ww/1THYAeQ==",
+-      "dependencies": {
+-        "node-domexception": "1.0.0",
+-        "web-streams-polyfill": "4.0.0-beta.3"
+-      },
+-      "engines": {
+-        "node": ">= 12.20"
+-      }
+-    },
+-    "node_modules/formdata-node/node_modules/web-streams-polyfill": {
+-      "version": "4.0.0-beta.3",
+-      "resolved": "https://registry.npmjs.org/web-streams-polyfill/-/web-streams-polyfill-4.0.0-beta.3.tgz",
+-      "integrity": "sha512-QW95TCTaHmsYfHDybGMwO5IJIM93I/6vTRk+daHTWFPhwh+C8Cg7j7XyKrwrj8Ib6vYXe0ocYNrmzY4xAAN6ug==",
+-      "engines": {
+-        "node": ">= 14"
+-      }
+-    },
+     "node_modules/fraction.js": {
+       "version": "5.3.4",
+       "resolved": "https://registry.npmjs.org/fraction.js/-/fraction.js-5.3.4.tgz",
+@@ -932,35 +838,6 @@
+       "resolved": "https://registry.npmjs.org/graceful-fs/-/graceful-fs-4.2.11.tgz",
+       "integrity": "sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ=="
+     },
+-    "node_modules/groq-sdk": {
+-      "version": "0.3.3",
+-      "resolved": "https://registry.npmjs.org/groq-sdk/-/groq-sdk-0.3.3.tgz",
+-      "integrity": "sha512-wdOeZ2QymPjjP3tmFpUAnfMisoLbt7xF2MfpROeFAngcqWbfTyB9j9pMWSEAMF/E4gZx8f2Y+5zswO0q92CSxA==",
+-      "dependencies": {
+-        "@types/node": "^18.11.18",
+-        "@types/node-fetch": "^2.6.4",
+-        "abort-controller": "^3.0.0",
+-        "agentkeepalive": "^4.2.1",
+-        "digest-fetch": "^1.3.0",
+-        "form-data-encoder": "1.7.2",
+-        "formdata-node": "^4.3.2",
+-        "node-fetch": "^2.6.7",
+-        "web-streams-polyfill": "^3.2.1"
+-      }
+-    },
+-    "node_modules/groq-sdk/node_modules/@types/node": {
+-      "version": "18.19.130",
+-      "resolved": "https://registry.npmjs.org/@types/node/-/node-18.19.130.tgz",
+-      "integrity": "sha512-GRaXQx6jGfL8sKfaIDD6OupbIHBr9jv7Jnaml9tB7l4v068PAOXqfcujMMo5PhbIs6ggR1XODELqahT2R8v0fg==",
+-      "dependencies": {
+-        "undici-types": "~5.26.4"
+-      }
+-    },
+-    "node_modules/groq-sdk/node_modules/undici-types": {
+-      "version": "5.26.5",
+-      "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-5.26.5.tgz",
+-      "integrity": "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="
+-    },
+     "node_modules/has-symbols": {
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/has-symbols/-/has-symbols-1.1.0.tgz",
+@@ -997,14 +874,6 @@
+         "node": ">= 0.4"
+       }
+     },
+-    "node_modules/humanize-ms": {
+-      "version": "1.2.1",
+-      "resolved": "https://registry.npmjs.org/humanize-ms/-/humanize-ms-1.2.1.tgz",
+-      "integrity": "sha512-Fl70vYtsAFb/C06PTS9dZBo7ihau+Tu/DNCk/OyHhea07S+aeMWpFFkUaXRa8fI+ScZbEI8dfSxwY7gxZ9SAVQ==",
+-      "dependencies": {
+-        "ms": "^2.0.0"
+-      }
+-    },
+     "node_modules/is-binary-path": {
+       "version": "2.1.0",
+       "resolved": "https://registry.npmjs.org/is-binary-path/-/is-binary-path-2.1.0.tgz",
+@@ -1016,11 +885,6 @@
+         "node": ">=8"
+       }
+     },
+-    "node_modules/is-buffer": {
+-      "version": "1.1.6",
+-      "resolved": "https://registry.npmjs.org/is-buffer/-/is-buffer-1.1.6.tgz",
+-      "integrity": "sha512-NcdALwpXkTm5Zvvbk7owOUSvVvBKDgKP5/ewfXEznmQFfs4ZRmanOeKBTjRVjka3QFoN6XJ+9F3USqfHqTaU5w=="
+-    },
+     "node_modules/is-core-module": {
+       "version": "2.16.1",
+       "resolved": "https://registry.npmjs.org/is-core-module/-/is-core-module-2.16.1.tgz",
+@@ -1118,16 +982,6 @@
+         "node": ">= 0.4"
+       }
+     },
+-    "node_modules/md5": {
+-      "version": "2.3.0",
+-      "resolved": "https://registry.npmjs.org/md5/-/md5-2.3.0.tgz",
+-      "integrity": "sha512-T1GITYmFaKuO91vxyoQMFETst+O71VUPEU3ze5GNzDm0OWdP8v1ziTaAEPUr/3kLsY3Sftgz242A1SetQiDL7g==",
+-      "dependencies": {
+-        "charenc": "0.0.2",
+-        "crypt": "0.0.2",
+-        "is-buffer": "~1.1.6"
+-      }
+-    },
+     "node_modules/merge2": {
+       "version": "1.4.1",
+       "resolved": "https://registry.npmjs.org/merge2/-/merge2-1.4.1.tgz",
+@@ -1167,11 +1021,6 @@
+         "node": ">= 0.6"
+       }
+     },
+-    "node_modules/ms": {
+-      "version": "2.1.3",
+-      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+-      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA=="
+-    },
+     "node_modules/mz": {
+       "version": "2.7.0",
+       "resolved": "https://registry.npmjs.org/mz/-/mz-2.7.0.tgz",
+@@ -1273,44 +1122,6 @@
+         "node": "^10 || ^12 || >=14"
+       }
+     },
+-    "node_modules/node-domexception": {
+-      "version": "1.0.0",
+-      "resolved": "https://registry.npmjs.org/node-domexception/-/node-domexception-1.0.0.tgz",
+-      "integrity": "sha512-/jKZoMpw0F8GRwl4/eLROPA3cfcXtLApP0QzLmUT/HuPCZWyB7IY9ZrMeKw2O/nFIqPQB3PVM9aYm0F312AXDQ==",
+-      "deprecated": "Use your platform's native DOMException instead",
+-      "funding": [
+-        {
+-          "type": "github",
+-          "url": "https://github.com/sponsors/jimmywarting"
+-        },
+-        {
+-          "type": "github",
+-          "url": "https://paypal.me/jimmywarting"
+-        }
+-      ],
+-      "engines": {
+-        "node": ">=10.5.0"
+-      }
+-    },
+-    "node_modules/node-fetch": {
+-      "version": "2.7.0",
+-      "resolved": "https://registry.npmjs.org/node-fetch/-/node-fetch-2.7.0.tgz",
+-      "integrity": "sha512-c4FRfUm/dbcWZ7U+1Wq0AwCyFL+3nt2bEw05wfxSz+DWpWsitgmSgYmy2dQdWyKC1694ELPqMs/YzUSNozLt8A==",
+-      "dependencies": {
+-        "whatwg-url": "^5.0.0"
+-      },
+-      "engines": {
+-        "node": "4.x || >=6.0.0"
+-      },
+-      "peerDependencies": {
+-        "encoding": "^0.1.0"
+-      },
+-      "peerDependenciesMeta": {
+-        "encoding": {
+-          "optional": true
+-        }
+-      }
+-    },
+     "node_modules/node-releases": {
+       "version": "2.0.27",
+       "resolved": "https://registry.npmjs.org/node-releases/-/node-releases-2.0.27.tgz",
+@@ -1813,11 +1624,6 @@
+         "node": ">=8.0"
+       }
+     },
+-    "node_modules/tr46": {
+-      "version": "0.0.3",
+-      "resolved": "https://registry.npmjs.org/tr46/-/tr46-0.0.3.tgz",
+-      "integrity": "sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw=="
+-    },
+     "node_modules/ts-interface-checker": {
+       "version": "0.1.13",
+       "resolved": "https://registry.npmjs.org/ts-interface-checker/-/ts-interface-checker-0.1.13.tgz",
+@@ -1844,7 +1650,8 @@
+     "node_modules/undici-types": {
+       "version": "6.21.0",
+       "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz",
+-      "integrity": "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="
++      "integrity": "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==",
++      "dev": true
+     },
+     "node_modules/update-browserslist-db": {
+       "version": "1.2.3",
+@@ -1892,28 +1699,6 @@
+       "engines": {
+         "node": ">=10.13.0"
+       }
+-    },
+-    "node_modules/web-streams-polyfill": {
+-      "version": "3.3.3",
+-      "resolved": "https://registry.npmjs.org/web-streams-polyfill/-/web-streams-polyfill-3.3.3.tgz",
+-      "integrity": "sha512-d2JWLCivmZYTSIoge9MsgFCZrt571BikcWGYkjC1khllbTeDlGqZ2D8vD8E/lJa8WGWbb7Plm8/XJYV7IJHZZw==",
+-      "engines": {
+-        "node": ">= 8"
+-      }
+-    },
+-    "node_modules/webidl-conversions": {
+-      "version": "3.0.1",
+-      "resolved": "https://registry.npmjs.org/webidl-conversions/-/webidl-conversions-3.0.1.tgz",
+-      "integrity": "sha512-2JAn3z8AR6rjK8Sm8orRC0h/bcl/DqL7tRPdGZ4I1CjdF+EaMLmYxBHyXuKL849eucPFhvBoxMsflfOb8kxaeQ=="
+-    },
+-    "node_modules/whatwg-url": {
+-      "version": "5.0.0",
+-      "resolved": "https://registry.npmjs.org/whatwg-url/-/whatwg-url-5.0.0.tgz",
+-      "integrity": "sha512-saE57nupxk6v3HY35+jzBwYa0rKSy0XR8JSxZPwgLr7ys0IBzhGviA1/TUGJLmSVqs8pb9AnvICXEuOHLprYTw==",
+-      "dependencies": {
+-        "tr46": "~0.0.3",
+-        "webidl-conversions": "^3.0.0"
+-      }
+     }
+   }
+ }
+diff --git a/package.json b/package.json
+index fd677e7..f5a7863 100644
+--- a/package.json
++++ b/package.json
+@@ -11,7 +11,6 @@
+   "dependencies": {
+     "axios": "^1.6.0",
+     "date-fns": "^3.0.6",
+-    "groq-sdk": "^0.3.0",
+     "lucide-react": "^0.309.0",
+     "next": "14.0.4",
+     "react": "^18",
+@@ -29,4 +28,4 @@
+   "engines": {
+     "node": ">=18.0.0"
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/pages/api/check-env.ts b/pages/api/check-env.ts
+index eaae132..aecfd51 100644
+--- a/pages/api/check-env.ts
++++ b/pages/api/check-env.ts
+@@ -1,36 +1,18 @@
+-// pages/api/check-env.ts
++// pages/api/check-env.ts — public endpoint, so it only reports set/not set (never any part of a key)
+ import type { NextApiRequest, NextApiResponse } from 'next';
+ 
+ export default function handler(req: NextApiRequest, res: NextApiResponse) {
+-  // Check if variables exist
+-  const groqKey = process.env.GROQ_API_KEY;
+-  const youtubeKey = process.env.YOUTUBE_API_KEY;
+-  
+-  // Check if they're in the correct format
+-  const isValidGroqKey = groqKey && groqKey.startsWith('gsk_');
+-  const isValidYouTubeKey = youtubeKey && youtubeKey.length > 20;
+-  
++  const isSet = (name: string) => !!process.env[name];
++
++  res.setHeader('Cache-Control', 'no-store');
+   res.status(200).json({
+     environment: process.env.NODE_ENV,
+-    hasGroqKey: !!groqKey,
+-    groqKeyValid: isValidGroqKey,
+-    groqKeyLength: groqKey?.length || 0,
+-    groqKeyPreview: groqKey ? groqKey.substring(0, 10) + '...' : 'Not set',
+-    
+-    hasYouTubeKey: !!youtubeKey,
+-    youtubeKeyValid: isValidYouTubeKey,
+-    youtubeKeyLength: youtubeKey?.length || 0,
+-    
+-    // Check other important env vars
+-    vercelUrl: process.env.VERCEL_URL,
+-    nextPublicUrl: process.env.NEXT_PUBLIC_APP_URL,
+-    
+-    // List all env vars with GROQ or YOUTUBE in name
+-    allRelevantEnvVars: Object.keys(process.env)
+-      .filter(key => key.includes('GROQ') || key.includes('YOUTUBE'))
+-      .reduce((obj, key) => {
+-        obj[key] = process.env[key] ? 'Set (hidden)' : 'Not set';
+-        return obj;
+-      }, {} as Record<string, string>)
++    GROQ_API_KEY: isSet('GROQ_API_KEY'),
++    GROQ_MODEL: process.env.GROQ_MODEL || 'openai/gpt-oss-120b (default)',
++    OLD_PUBLIC_GROQ_KEY_STILL_SET: isSet('NEXT_PUBLIC_GROQ_API_KEY'),
++    ANTHROPIC_API_KEY_optional: isSet('ANTHROPIC_API_KEY'),
++    FOOTBALL_DATA_API_KEY: isSet('FOOTBALL_DATA_API_KEY') || isSet('NEXT_PUBLIC_FOOTBALL_DATA_API_KEY'),
++    BSD_API_KEY: isSet('NEXT_PUBLIC_BSD_API_KEY'),
++    YOUTUBE_API_KEY: isSet('NEXT_PUBLIC_YOUTUBE_API_KEY') || isSet('YOUTUBE_API_KEY'),
+   });
+-}
+\ No newline at end of file
++}
+diff --git a/services/aiMatchGenerator.ts b/services/aiMatchGenerator.ts
+deleted file mode 100644
+index 7d86fe3..0000000
+--- a/services/aiMatchGenerator.ts
++++ /dev/null
+@@ -1,54 +0,0 @@
+-// services/aiMatchGenerator.ts - NEW FILE
+-import Groq from 'groq-sdk';
+-
+-const groq = new Groq({
+-  apiKey: process.env.NEXT_PUBLIC_GROQ_API_KEY,
+-  dangerouslyAllowBrowser: true
+-});
+-
+-export const generateAIMatches = async (
+-  leagueCode: string,
+-  matchType: 'results' | 'upcoming',
+-  count: number = 10
+-) => {
+-  const leagueMap = {
+-    'PD': 'La Liga (Spain)',
+-    'PL': 'Premier League (England)',
+-    'SA': 'Serie A (Italy)',
+-    'BL1': 'Bundesliga (Germany)',
+-    'FL1': 'Ligue 1 (France)',
+-    'BSA': 'Brasileirão (Brazil)',
+-    'CLI': 'Liga MX (Mexico)',
+-    'CL': 'Champions League'
+-  };
+-
+-  const prompt = `Generate ${count} ${matchType === 'results' ? 'recent match results' : 'upcoming scheduled matches'} 
+-  for ${leagueMap[leagueCode] || leagueCode} for the 2025/2026 season. 
+-  Use REAL teams from the league. For results, include realistic scores. 
+-  For upcoming matches, include realistic dates within the next 30 days.
+-  
+-  Return JSON format: {
+-    matches: Array<{
+-      id: string,
+-      homeTeam: { name: string, goals?: number },
+-      awayTeam: { name: string, goals?: number },
+-      score: string,
+-      date: string,
+-      venue: string,
+-      status: 'FINISHED' | 'SCHEDULED'
+-    }>
+-  }`;
+-
+-  try {
+-    const completion = await groq.chat.completions.create({
+-      messages: [{ role: 'user', content: prompt }],
+-      model: 'llama-3.3-70b-versatile',
+-      temperature: 0.3,
+-      response_format: { type: 'json_object' }
+-    });
+-
+-    return JSON.parse(completion.choices[0].message.content);
+-  } catch (error) {
+-    return generateFallbackMatches(leagueCode, matchType, count);
+-  }
+-};
+\ No newline at end of file
+diff --git a/services/groqService.ts b/services/groqService.ts
+index d6e709a..7c29c9b 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -1,7 +1,6 @@
+-// services/groqService.ts - DYNAMIC AI-POWERED SOLUTION
+-// Uses: AI fuzzy matching + Multiple API sources + Smart fallbacks
+-
+-import Groq from 'groq-sdk';
++// services/groqService.ts — AI search via the server route /api/ai (Groq free tier).
++// The Groq key now lives only on the server (GROQ_API_KEY), never in the browser.
++// Nothing secret is shipped to the browser any more.
+ 
+ // Types
+ export interface Player {
+@@ -17,6 +16,10 @@ export interface Player {
+   internationalGoals?: number;
+   majorAchievements: string[];
+   careerSummary: string;
++  preferredPosition?: string;
++  preferredFoot?: string;
++  careerTimeline?: Array<{ team: string; years: string; appearances?: number; goals?: number }>;
++  latestTransfer?: { fromTeam: string; toTeam: string; date: string; fee: string };
+   _source?: string;
+   _lastVerified?: string;
+   _imageUrl?: string;
+@@ -34,6 +37,7 @@ export interface Team {
+   foundedYear?: number;
+   website?: string;
+   venue?: string;
++  summary?: string;
+   majorAchievements: {
+     worldCup?: string[];
+     international?: string[];
+@@ -65,222 +69,173 @@ export interface GROQSearchResponse {
+     correctedQuery?: string;
+   };
+ }
++export type SearchResponse = GROQSearchResponse;
+ 
+ // ============================================================================
+ // CONFIGURATION
+ // ============================================================================
+ 
+-const CURRENT_SEASON = '2024/2025';
+-const SEASON_YEAR = '2024';
++// Season rolls over in July: Dec 2026 -> "2026/2027"
++const now = new Date();
++const seasonStart = now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
++const CURRENT_SEASON = `${seasonStart}/${seasonStart + 1}`;
++const SEASON_YEAR = String(now.getFullYear());
+ const CACHE_TTL = 30 * 60 * 1000;
+ 
+-const groq = new Groq({
+-  apiKey: process.env.NEXT_PUBLIC_GROQ_API_KEY || '',
+-  dangerouslyAllowBrowser: true,
+-});
+-
+ const cache = new Map<string, { data: GROQSearchResponse; timestamp: number }>();
+ 
+-// List of common player names (to auto-detect player vs team)
+-const COMMON_PLAYER_NAMES = [
+-  'messi', 'ronaldo', 'vinicius', 'vini', 'lamine', 'yamal', 'mbappe', 'mbappé',
+-  'haaland', 'neymar', 'salah', 'lewandowski', 'de bruyne', 'bellingham', 'pedri',
+-  'gavi', 'musiala', 'wirtz', 'havertz', 'sane', 'kroos', 'modric', 'valverde',
+-  'camavinga', 'tchouameni', 'rodrygo', 'raphinha', 'dembele', 'griezmann',
+-  'kane', 'son', 'van dijk', 'salah', 'mane', 'ribery', 'robben', 'muller',
+-  'ramos', 'pique', 'puyol', 'xavi', 'iniesta', 'busquets', 'alba', 'alves',
+-  'mendy', 'walker', 'stones', 'dias', 'gvardiol', 'kimmich', 'goretzka'
+-];
+-
+ // ============================================================================
+-// AI-POWERED TEAM/PLAYER NAME CORRECTION & DISAMBIGUATION
++// AI (via /api/ai)
+ // ============================================================================
+ 
+-async function correctQueryWithAI(query: string): Promise<{
+-  corrected: string;
+-  type: 'club' | 'national' | 'player';
+-  confidence: number;
++interface LookupResult {
++  kind: 'player' | 'club' | 'national' | 'unknown';
++  name: string;
+   country?: string;
+-}> {
+-  console.log(`🤖 [AI] Analyzing query: "${query}"`);
+-  
+-  const systemPrompt = `You are a football database expert. Analyze the query and return a JSON object.
+-
+-RULES:
+-1. Determine if it's a club, national team, or player
+-2. Correct any misspellings
+-3. For ambiguous names like "Barcelona", determine if the user likely means FC Barcelona (Spain) vs Barcelona SC (Ecuador)
+-4. For national teams, return the standard FIFA country name
+-5. For players, return the full name
+-
+-Return ONLY valid JSON in this format:
+-{"corrected": "official name", "type": "club or national or player", "confidence": 0-100, "country": "country name if applicable"}
+-
+-Examples:
+-- "barca" -> {"corrected": "FC Barcelona", "type": "club", "confidence": 95, "country": "Spain"}
+-- "real madird" -> {"corrected": "Real Madrid", "type": "club", "confidence": 95, "country": "Spain"}
+-- "brazil" -> {"corrected": "Brazil", "type": "national", "confidence": 100, "country": "Brazil"}
+-- "messi" -> {"corrected": "Lionel Messi", "type": "player", "confidence": 100, "country": "Argentina"}
+-- "vini" -> {"corrected": "Vinícius Júnior", "type": "player", "confidence": 95, "country": "Brazil"}
+-- "lamine" -> {"corrected": "Lamine Yamal", "type": "player", "confidence": 95, "country": "Spain"}`;
++  confidence: number;
++  player?: {
++    position: string;
++    preferredPosition?: string;
++    preferredFoot?: string;
++    currentTeam: string;
++    birthDate?: string;
++    nationality: string;
++    careerGoals?: number | null;
++    careerAssists?: number | null;
++    internationalAppearances?: number | null;
++    internationalGoals?: number | null;
++    majorAchievements?: string[];
++    careerSummary: string;
++    careerTimeline?: Array<{ team: string; years: string }>;
++    latestTransfer?: { fromTeam: string; toTeam: string; date: string; fee: string };
++  };
++  team?: {
++    coach: string;
++    stadium?: string;
++    foundedYear?: number | null;
++    summary: string;
++    worldCup?: string[];
++    continental?: string[];
++    domestic?: string[];
++    international?: string[];
++  };
++}
+ 
++async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+-    const completion = await groq.chat.completions.create({
+-      messages: [
+-        { role: 'system', content: systemPrompt },
+-        { role: 'user', content: query }
+-      ],
+-      model: 'llama-3.3-70b-versatile',
+-      temperature: 0.1,
+-      max_tokens: 150,
+-    });
+-
+-    const result = completion.choices[0]?.message?.content?.trim() || '';
+-    const jsonMatch = result.match(/\{[\s\S]*\}/);
+-    
+-    if (jsonMatch) {
+-      const parsed = JSON.parse(jsonMatch[0]);
+-      console.log(`🤖 [AI] Result:`, parsed);
+-      return {
+-        corrected: parsed.corrected,
+-        type: parsed.type,
+-        confidence: parsed.confidence,
+-        country: parsed.country
+-      };
++    const res = await fetch(`/api/ai?${new URLSearchParams(params).toString()}`);
++    if (!res.ok) {
++      console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
++      return null;
+     }
+-    
+-    return { corrected: query, type: 'club', confidence: 50 };
+-    
+-  } catch (error) {
+-    console.error('[AI] Error:', error);
+-    return { corrected: query, type: 'club', confidence: 50 };
++    const json = await res.json();
++    return (json?.data as T) ?? null;
++  } catch (err) {
++    console.error('[AI] request failed', err);
++    return null;
+   }
+ }
+ 
+-// ============================================================================
+-// PLAYER SEARCH
+-// ============================================================================
++const orUndef = (n: number | null | undefined) => (typeof n === 'number' ? n : undefined);
+ 
+-async function searchPlayer(query: string): Promise<GROQSearchResponse> {
+-  console.log(`👤 [PLAYER SEARCH] "${query}"`);
+-  
+-  const systemPrompt = `You are a football database expert. Provide detailed information about the football player "${query}".
+-
+-Return a JSON object with this exact structure:
+-{
+-  "name": "Full player name",
+-  "position": "Position (e.g., Forward, Midfielder, Defender, Goalkeeper)",
+-  "currentTeam": "Current club",
+-  "age": number,
+-  "nationality": "Country",
+-  "careerGoals": number or null,
+-  "careerAssists": number or null,
+-  "internationalAppearances": number or null,
+-  "internationalGoals": number or null,
+-  "majorAchievements": ["Achievement 1", "Achievement 2"],
+-  "careerSummary": "Brief summary of their career"
++function playerFromLookup(l: LookupResult): Player {
++  const p = l.player!;
++  return {
++    name: l.name,
++    position: p.position || 'Unknown',
++    preferredPosition: p.preferredPosition,
++    preferredFoot: p.preferredFoot && p.preferredFoot !== 'Unknown' ? p.preferredFoot : undefined,
++    currentTeam: p.currentTeam || 'Unknown',
++    nationality: p.nationality || l.country || '',
++    age: p.birthDate ? calculateAge(p.birthDate) : undefined,
++    careerGoals: orUndef(p.careerGoals),
++    careerAssists: orUndef(p.careerAssists),
++    internationalAppearances: orUndef(p.internationalAppearances),
++    internationalGoals: orUndef(p.internationalGoals),
++    majorAchievements: p.majorAchievements || [],
++    careerSummary: p.careerSummary || '',
++    careerTimeline: p.careerTimeline?.length ? p.careerTimeline : undefined,
++    latestTransfer: p.latestTransfer?.toTeam ? p.latestTransfer : undefined,
++    _source: 'AI',
++    _lastVerified: new Date().toISOString(),
++  };
+ }
+ 
+-If you don't know the player, return null.`;
++function achievementsFromLookup(l: LookupResult | null): Team['majorAchievements'] {
++  const t = l?.team;
++  return {
++    worldCup: t?.worldCup || [],
++    international: t?.international || [],
++    continental: t?.continental || [],
++    domestic: t?.domestic || [],
++  };
++}
+ 
+-  try {
+-    const completion = await groq.chat.completions.create({
+-      messages: [
+-        { role: 'system', content: systemPrompt },
+-        { role: 'user', content: query }
+-      ],
+-      model: 'llama-3.3-70b-versatile',
+-      temperature: 0.3,
+-      max_tokens: 600,
+-    });
+-
+-    const result = completion.choices[0]?.message?.content?.trim() || '';
+-    const jsonMatch = result.match(/\{[\s\S]*\}/);
+-    
+-    if (jsonMatch) {
+-      const playerData = JSON.parse(jsonMatch[0]);
+-      if (playerData && playerData.name) {
+-        const player: Player = {
+-          name: playerData.name,
+-          position: playerData.position || 'Unknown',
+-          nationality: playerData.nationality || '',
+-          age: playerData.age,
+-          currentTeam: playerData.currentTeam || 'Unknown',
+-          careerGoals: playerData.careerGoals,
+-          careerAssists: playerData.careerAssists,
+-          internationalAppearances: playerData.internationalAppearances,
+-          internationalGoals: playerData.internationalGoals,
+-          majorAchievements: playerData.majorAchievements || [],
+-          careerSummary: playerData.careerSummary || `${playerData.name} is a football player.`,
+-          _source: 'AI Search',
+-          _lastVerified: new Date().toISOString()
+-        };
+-        
+-        return {
+-          players: [player],
+-          teams: [],
+-          youtubeQuery: `${playerData.name} highlights ${SEASON_YEAR}`,
+-          _metadata: {
+-            source: 'AI Player Search',
+-            confidence: 85,
+-            season: CURRENT_SEASON,
+-            verified: false,
+-            hasSquad: false
+-          }
+-        };
+-      }
+-    }
+-    
+-    // Fallback: try to get player from Wikipedia
+-    const wikiPlayer = await searchPlayerFromWikipedia(query);
+-    if (wikiPlayer) {
+-      return {
+-        players: [wikiPlayer],
+-        teams: [],
+-        youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
+-        _metadata: {
+-          source: 'Wikipedia',
+-          confidence: 70,
+-          season: CURRENT_SEASON,
+-          verified: false,
+-          hasSquad: false
+-        }
+-      };
+-    }
+-    
++async function generateAISquad(teamName: string, teamType: 'club' | 'national', language: string): Promise<Player[]> {
++  const res = await callAI<{ players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
++    task: 'squad',
++    team: teamName,
++    type: teamType,
++    lang: language,
++  });
++  return (res?.players || []).map((p) => ({
++    name: p.name,
++    position: p.position || 'Unknown',
++    nationality: p.nationality || '',
++    age: orUndef(p.age),
++    currentTeam: teamName,
++    majorAchievements: [],
++    careerSummary: `${p.name} plays for ${teamName}.`,
++    _source: 'AI Generated',
++    _lastVerified: new Date().toISOString(),
++  }));
++}
++
++function meta(extra: Partial<NonNullable<GROQSearchResponse['_metadata']>>): GROQSearchResponse['_metadata'] {
++  return { source: 'AI', confidence: 0, season: CURRENT_SEASON, verified: false, hasSquad: false, ...extra };
++}
++
++// ============================================================================
++// PLAYER SEARCH
++// ============================================================================
++
++async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[]): Promise<GROQSearchResponse> {
++  if (lookup?.kind === 'player' && lookup.player) {
++    const player = playerFromLookup(lookup);
+     return {
+-      players: [],
++      players: [player],
+       teams: [],
+-      youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
+-      error: `Player "${query}" not found.`,
+-      _metadata: {
+-        source: 'Not Found',
+-        confidence: 0,
+-        season: CURRENT_SEASON,
+-        verified: false,
+-        hasSquad: false
+-      }
++      youtubeQuery: `${player.name} highlights ${SEASON_YEAR}`,
++      _metadata: meta({
++        confidence: lookup.confidence,
++        warning: 'AI-generated profile — figures may be out of date.',
++        verificationSteps: steps,
++        originalQuery: query,
++        correctedQuery: lookup.name !== query ? lookup.name : undefined,
++      }),
+     };
+-    
+-  } catch (error) {
+-    console.error('[PLAYER SEARCH] Error:', error);
++  }
++
++  steps.push('📚 Trying Wikipedia...');
++  const wikiPlayer = await searchPlayerFromWikipedia(lookup?.name || query);
++  if (wikiPlayer) {
+     return {
+-      players: [],
++      players: [wikiPlayer],
+       teams: [],
+-      youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
+-      error: 'Error searching for player.',
+-      _metadata: {
+-        source: 'Error',
+-        confidence: 0,
+-        season: CURRENT_SEASON,
+-        verified: false,
+-        hasSquad: false
+-      }
++      youtubeQuery: `${wikiPlayer.name} highlights ${SEASON_YEAR}`,
++      _metadata: meta({ source: 'Wikipedia', confidence: 70, verificationSteps: steps, originalQuery: query }),
+     };
+   }
++
++  return {
++    players: [],
++    teams: [],
++    youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
++    error: `Player "${query}" not found.`,
++    _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
++  };
+ }
+ 
+-// Wikipedia fallback for players
+ async function searchPlayerFromWikipedia(query: string): Promise<Player | null> {
+   try {
+     // Try with the query as-is
+@@ -356,18 +311,13 @@ async function searchPlayerFromWikipedia(query: string): Promise<Player | null>
+ // ============================================================================
+ 
+ async function searchFootballDataAPI(teamName: string, country?: string): Promise<{ team: Team; players: Player[] } | null> {
+-  const API_KEY = process.env.FOOTBALL_DATA_API_KEY || process.env.NEXT_PUBLIC_FOOTBALL_DATA_API_KEY;
+-  
+-  if (!API_KEY) {
+-    console.warn('[Football Data API] No API key');
+-    return null;
+-  }
++  // The key lives on the server (football-proxy route); the browser never needs it.
+ 
+   try {
+     console.log(`📡 [Football Data API] Searching: ${teamName}`);
+     
+     const searchResponse = await fetch(
+-      `/api/football-proxy?endpoint=/teams?limit=50`
++      `/api/football-proxy?endpoint=${encodeURIComponent('/teams?limit=500')}`
+     );
+     
+     if (!searchResponse.ok) return null;
+@@ -575,292 +525,186 @@ async function searchBSDAPI(teamName: string, teamType: 'club' | 'national'): Pr
+   }
+ }
+ 
++
+ // ============================================================================
+-// AI-POWERED FALLBACK - Generate realistic squad using AI
++// HELPER FUNCTIONS
+ // ============================================================================
+ 
+-async function generateAISquad(teamName: string, teamType: 'club' | 'national'): Promise<Player[]> {
+-  console.log(`🤖 [AI] Generating realistic squad for: ${teamName}`);
+-  
+-  const systemPrompt = `You are a football database expert. Generate a realistic current squad for ${teamName} ${teamType === 'national' ? 'national team' : 'football club'}.
+-  
+-Return ONLY a JSON array of 15-20 players with this exact structure:
+-[
+-  {"name": "Player Name", "position": "Goalkeeper/Defender/Midfielder/Forward", "nationality": "Country", "age": number}
+-]
+-
+-Use real current players. For clubs, use their actual squad. For national teams, use their current call-ups.`;
+-
++function calculateAge(dateOfBirth: string): number | undefined {
++  if (!dateOfBirth) return undefined;
+   try {
+-    const completion = await groq.chat.completions.create({
+-      messages: [
+-        { role: 'system', content: systemPrompt },
+-        { role: 'user', content: `Generate squad for ${teamName}` }
+-      ],
+-      model: 'llama-3.3-70b-versatile',
+-      temperature: 0.3,
+-      max_tokens: 1000,
+-    });
+-
+-    const result = completion.choices[0]?.message?.content?.trim() || '';
+-    const jsonMatch = result.match(/\[[\s\S]*\]/);
+-    
+-    if (jsonMatch) {
+-      const players = JSON.parse(jsonMatch[0]);
+-      return players.map((p: any) => ({
+-        name: p.name,
+-        position: p.position || 'Unknown',
+-        nationality: p.nationality || '',
+-        age: p.age,
+-        currentTeam: teamName,
+-        majorAchievements: [],
+-        careerSummary: `${p.name} plays for ${teamName}.`,
+-        _source: 'AI Generated',
+-        _lastVerified: new Date().toISOString()
+-      }));
+-    }
+-    
+-    return [];
+-    
+-  } catch (error) {
+-    console.error('[AI] Squad generation error:', error);
+-    return [];
++    const birthDate = new Date(dateOfBirth);
++    if (isNaN(birthDate.getTime())) return undefined;
++    const today = new Date();
++    let age = today.getFullYear() - birthDate.getFullYear();
++    const monthDiff = today.getMonth() - birthDate.getMonth();
++    if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birthDate.getDate())) age--;
++    if (age < 15 || age > 50) return undefined;
++    return age;
++  } catch {
++    return undefined;
+   }
+ }
+ 
++
+ // ============================================================================
+-// FETCH ACHIEVEMENTS FROM WIKIPEDIA (Dynamic)
++// MAIN SEARCH (one AI call, then verified APIs for squads)
+ // ============================================================================
+ 
+-async function fetchAchievementsFromWikipedia(teamName: string): Promise<Team['majorAchievements']> {
+-  try {
+-    const response = await fetch(
+-      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(teamName.replace(' ', '_'))}`
+-    );
+-    
+-    if (!response.ok) return { worldCup: [], international: [], continental: [], domestic: [] };
+-    
+-    const data = await response.json();
+-    const extract = data.extract || '';
+-    
+-    const achievements: Team['majorAchievements'] = {
+-      worldCup: [],
+-      international: [],
+-      continental: [],
+-      domestic: []
+-    };
+-    
+-    if (extract.includes('World Cup') || extract.includes('FIFA World Cup')) {
+-      const years = extract.match(/\b(19|20)\d{2}\b/g);
+-      if (years) achievements.worldCup = [...new Set(years)];
+-    }
+-    
+-    if (extract.includes('Champions League') || extract.includes('Copa América') || extract.includes('European Championship')) {
+-      achievements.international = [extract.match(/[^.]*?(?:Champions League|Copa América|European Championship)[^.]*\./)?.[0] || ''];
+-    }
+-    
+-    if (extract.includes('La Liga') || extract.includes('Premier League') || extract.includes('Bundesliga')) {
+-      achievements.domestic = [extract.match(/[^.]*?(?:La Liga|Premier League|Bundesliga|Serie A|Ligue 1)[^.]*\./)?.[0] || ''];
+-    }
+-    
+-    return achievements;
+-    
+-  } catch (error) {
+-    console.error('[Wikipedia] Error fetching achievements:', error);
+-    return { worldCup: [], international: [], continental: [], domestic: [] };
+-  }
+-}
++async function searchEntity(query: string, mode: 'player' | 'team', language: string): Promise<GROQSearchResponse> {
++  const steps: string[] = [`Original query: "${query}"`, '🤖 AI identifying query...'];
+ 
+-// ============================================================================
+-// MAIN SEARCH FUNCTION (Dynamic - No Hardcoding)
+-// ============================================================================
++  // Single AI call: classification + profile data
++  const lookup = await callAI<LookupResult>({ task: 'lookup', q: query.trim().toLowerCase(), mode, lang: language });
+ 
+-async function searchTeam(query: string): Promise<GROQSearchResponse> {
+-  console.log(`🔍 [TEAM SEARCH] "${query}"`);
+-  
+-  const verificationSteps: string[] = [];
+-  verificationSteps.push(`Original query: "${query}"`);
+-  
+-  // Step 1: AI-powered name correction
+-  verificationSteps.push('🤖 AI analyzing query...');
+-  const aiResult = await correctQueryWithAI(query);
+-  const searchQuery = aiResult.corrected;
+-  const queryType = aiResult.type;
+-  verificationSteps.push(`✅ AI identified: ${searchQuery} (${queryType})`);
+-  
+-  // If AI detected it's a player, handle differently
+-  if (queryType === 'player') {
+-    verificationSteps.push('👤 Handling as player search...');
+-    const playerResult = await searchPlayer(searchQuery);
+-    playerResult._metadata = {
+-      ...playerResult._metadata,
+-      verificationSteps,
+-      originalQuery: query,
+-      correctedQuery: searchQuery !== query ? searchQuery : undefined
++  if (lookup) steps.push(`✅ Identified: ${lookup.name} (${lookup.kind})`);
++  else steps.push('⚠️ AI unavailable, falling back to data APIs');
++
++  if (lookup?.kind === 'unknown') {
++    return {
++      players: [],
++      teams: [],
++      youtubeQuery: `${query} football`,
++      error: `No football player or team found for "${query}".`,
++      _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
+     };
+-    return playerResult;
+   }
+-  
++
++  const isPlayer = lookup ? lookup.kind === 'player' : mode === 'player';
++  if (isPlayer) return searchPlayer(query, lookup, steps);
++
++  const name = lookup?.name || query;
++  const teamType: 'club' | 'national' = lookup?.kind === 'national' ? 'national' : 'club';
+   let result: { team: Team; players: Player[] } | null = null;
+   let source = '';
+-  
+-  // Step 2: Try Football Data API first (best for clubs)
+-  verificationSteps.push('📡 Trying Football Data API...');
+-  result = await searchFootballDataAPI(searchQuery, aiResult.country);
+-  if (result) {
+-    source = 'Football Data API';
+-    verificationSteps.push(`✅ Found via Football Data API`);
+-  }
+-  
+-  // Step 3: Try BSD API as fallback
++
++  // Verified squad data first
++  steps.push('📡 Trying Football Data API...');
++  result = await searchFootballDataAPI(name, lookup?.country);
++  if (result) source = 'Football Data API';
++
+   if (!result) {
+-    verificationSteps.push('📡 Trying BSD API...');
+-    const teamType = aiResult.type === 'national' ? 'national' : 'club';
+-    result = await searchBSDAPI(searchQuery, teamType);
+-    if (result) {
+-      source = 'BSD API';
+-      verificationSteps.push(`✅ Found via BSD API`);
+-    }
++    steps.push('📡 Trying BSD API...');
++    result = await searchBSDAPI(name, teamType);
++    if (result) source = 'BSD API';
+   }
+-  
+-  // Step 4: If found but no players, generate using AI
+-  if (result && result.players.length === 0) {
+-    verificationSteps.push('🤖 No squad data, generating with AI...');
+-    const aiPlayers = await generateAISquad(result.team.name, result.team.type);
+-    result.players = aiPlayers;
+-    if (aiPlayers.length > 0) {
+-      verificationSteps.push(`✅ AI generated ${aiPlayers.length} players`);
+-    }
+-  }
+-  
+-  // Step 5: Fetch achievements from Wikipedia
+-  if (result) {
+-    verificationSteps.push('📚 Fetching achievements from Wikipedia...');
+-    const achievements = await fetchAchievementsFromWikipedia(result.team.name);
+-    result.team.majorAchievements = achievements;
+-    verificationSteps.push(`✅ Achievements retrieved`);
+-  }
+-  
+-  // Step 6: Return result or error
++
+   if (result) {
++    steps.push(`✅ Found via ${source}`);
++    const t = result.team;
++    // Fill gaps from the AI lookup (coach, summary, honours) — no extra call
++    if (lookup?.team) {
++      if (!t.currentCoach || t.currentCoach === 'Information not available') t.currentCoach = lookup.team.coach;
++      if (!t.stadium || t.stadium.startsWith('Venue ID')) t.stadium = lookup.team.stadium || t.stadium;
++      if (!t.foundedYear) t.foundedYear = orUndef(lookup.team.foundedYear);
++      t.summary = lookup.team.summary;
++      t.majorAchievements = achievementsFromLookup(lookup);
++    }
++    if (result.players.length === 0) {
++      steps.push('🤖 No squad data, asking AI...');
++      result.players = await generateAISquad(t.name, t.type, language);
++    }
+     return {
+       players: result.players,
+-      teams: [result.team],
+-      youtubeQuery: `${result.team.name} highlights ${SEASON_YEAR}`,
+-      _metadata: {
++      teams: [t],
++      youtubeQuery: `${t.name} highlights ${SEASON_YEAR}`,
++      _metadata: meta({
+         source,
+         confidence: 85,
+-        season: CURRENT_SEASON,
+         verified: true,
+         hasSquad: result.players.length > 0,
+         squadCount: result.players.length,
+-        verificationSteps,
++        verificationSteps: steps,
+         originalQuery: query,
+-        correctedQuery: searchQuery !== query ? searchQuery : undefined
+-      }
++        correctedQuery: name !== query ? name : undefined,
++      }),
++    };
++  }
++
++  if (!lookup) {
++    return {
++      players: [],
++      teams: [],
++      youtubeQuery: `${query} football`,
++      error: 'Search is temporarily unavailable. Please try again.',
++      _metadata: meta({ source: 'Error', verificationSteps: steps, originalQuery: query }),
+     };
+   }
+-  
+-  // Ultimate fallback - AI generates everything
+-  verificationSteps.push('🤖 No API data, generating complete team with AI...');
++
++  // No API data: build the team from AI
++  steps.push('🤖 No API data, using AI for team and squad...');
+   const aiTeam: Team = {
+-    name: searchQuery,
+-    type: aiResult.type === 'national' ? 'national' : 'club',
+-    country: aiResult.country || '',
+-    currentCoach: 'Information not available',
+-    majorAchievements: {},
+-    _source: 'AI Generated',
++    name,
++    type: teamType,
++    country: lookup.country || '',
++    currentCoach: lookup.team?.coach || 'Information not available',
++    stadium: lookup.team?.stadium,
++    foundedYear: orUndef(lookup.team?.foundedYear),
++    summary: lookup.team?.summary,
++    majorAchievements: achievementsFromLookup(lookup),
++    _source: 'AI',
+     _verified: false,
+-    _confidence: 40
++    _confidence: lookup.confidence,
+   };
+-  
+-  const aiPlayers = await generateAISquad(searchQuery, aiResult.type === 'national' ? 'national' : 'club');
+-  
++  const aiPlayers = await generateAISquad(name, teamType, language);
++
+   return {
+     players: aiPlayers,
+     teams: [aiTeam],
+-    youtubeQuery: `${searchQuery} highlights ${SEASON_YEAR}`,
+-    _metadata: {
+-      source: 'AI Generated',
+-      confidence: 40,
+-      season: CURRENT_SEASON,
+-      verified: false,
++    youtubeQuery: `${name} highlights ${SEASON_YEAR}`,
++    _metadata: meta({
++      confidence: lookup.confidence,
+       hasSquad: aiPlayers.length > 0,
+       squadCount: aiPlayers.length,
+-      warning: 'Team data generated by AI - may not be accurate',
+-      verificationSteps,
++      warning: 'Team data generated by AI — may not be accurate',
++      verificationSteps: steps,
+       originalQuery: query,
+-      correctedQuery: searchQuery !== query ? searchQuery : undefined
+-    }
++      correctedQuery: name !== query ? name : undefined,
++    }),
+   };
+ }
+ 
+-// ============================================================================
+-// HELPER FUNCTIONS
+-// ============================================================================
+-
+-function calculateAge(dateOfBirth: string): number | undefined {
+-  if (!dateOfBirth) return undefined;
+-  try {
+-    const birthDate = new Date(dateOfBirth);
+-    if (isNaN(birthDate.getTime())) return undefined;
+-    const today = new Date();
+-    let age = today.getFullYear() - birthDate.getFullYear();
+-    const monthDiff = today.getMonth() - birthDate.getMonth();
+-    if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birthDate.getDate())) age--;
+-    if (age < 15 || age > 50) return undefined;
+-    return age;
+-  } catch {
+-    return undefined;
+-  }
+-}
+-
+ // ============================================================================
+ // EXPORTED FUNCTIONS
+ // ============================================================================
+ 
+-export const searchWithGROQ = async (
+-  query: string, 
+-  language: string = 'en', 
+-  bustCache: boolean = false, 
++export const searchFootball = async (
++  query: string,
++  language: string = 'en',
++  bustCache: boolean = false,
+   isTeamSearch: boolean = true
+ ): Promise<GROQSearchResponse> => {
+-  
+-  console.log(`🔍 [GROQ SERVICE] Search: "${query}" | Team Mode: ${isTeamSearch}`);
+-  
+-  const cacheKey = `${query}_${isTeamSearch}_${language}`;
+-  
++  const mode = isTeamSearch ? 'team' : 'player';
++  const cacheKey = `${query.trim().toLowerCase()}_${mode}_${language}`;
++
+   if (!bustCache && cache.has(cacheKey)) {
+     const cached = cache.get(cacheKey)!;
+-    if (Date.now() - cached.timestamp < CACHE_TTL) {
+-      console.log(`📦 [CACHE] Using cached result`);
+-      return cached.data;
+-    }
++    if (Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
+   }
+-  
++
+   try {
+-    const result = await searchTeam(query);
+-    cache.set(cacheKey, { data: result, timestamp: Date.now() });
++    const result = await searchEntity(query, mode, language);
++    if (!result.error) cache.set(cacheKey, { data: result, timestamp: Date.now() });
+     return result;
+   } catch (error: any) {
+-    console.error('[GROQ] Search error:', error);
++    console.error('[Search] error:', error);
+     return {
+       players: [],
+       teams: [],
+       youtubeQuery: `${query} football`,
+       error: 'Search failed. Please try again.',
+-      _metadata: { source: 'Error', confidence: 0, season: CURRENT_SEASON, verified: false, hasSquad: false }
++      _metadata: meta({ source: 'Error' }),
+     };
+   }
+ };
+ 
+-export const getHistoricalPlayers = async (): Promise<Player[]> => {
+-  return [];
+-};
++// Backwards-compatible name used by app/page.tsx and app/teams/page.tsx
++export const searchWithGROQ = searchFootball;
++
++export const getHistoricalPlayers = async (): Promise<Player[]> => [];
+ 
+ export const clearSearchCache = () => {
+   cache.clear();
+-  console.log('🧹 Cache cleared');
+ };
+ 
+-export const getCurrentSeason = () => CURRENT_SEASON;
+\ No newline at end of file
++export const getCurrentSeason = () => CURRENT_SEASON;
+diff --git a/services/liveMatchesService.ts b/services/liveMatchesService.ts
+deleted file mode 100644
+index 9190192..0000000
+--- a/services/liveMatchesService.ts
++++ /dev/null
+@@ -1,54 +0,0 @@
+-// services/liveMatchesService.ts - NEW FILE
+-import { Groq } from 'groq-sdk';
+-
+-interface MatchSource {
+-  footballDataApi?: any;
+-  groqAI?: any;
+-  wikipedia?: any;
+-  lastVerified: Date;
+-  confidence: 'high' | 'medium' | 'low';
+-}
+-
+-export const fetchVerifiedMatches = async (
+-  competitionId: string,
+-  matchType: 'results' | 'upcoming' | 'live'
+-): Promise<MatchSource> => {
+-  const sources: MatchSource = {
+-    lastVerified: new Date(),
+-    confidence: 'low'
+-  };
+-
+-  // 1. Try Football Data API first (highest priority)
+-  try {
+-    const footballData = await fetchFootballDataMatches(competitionId, matchType);
+-    if (footballData) {
+-      sources.footballDataApi = footballData;
+-      sources.confidence = 'high';
+-    }
+-  } catch (error) {
+-    console.log('[Matches] Football Data API failed, trying GROQ...');
+-  }
+-
+-  // 2. If API fails, use GROQ AI as fallback
+-  if (!sources.footballDataApi) {
+-    try {
+-      const groqMatches = await fetchGROQMatches(competitionId, matchType);
+-      if (groqMatches) {
+-        sources.groqAI = groqMatches;
+-        sources.confidence = 'medium';
+-      }
+-    } catch (error) {
+-      console.log('[Matches] GROQ failed, using Wikipedia...');
+-    }
+-  }
+-
+-  // 3. Final fallback: Wikipedia for basic info
+-  if (!sources.footballDataApi && !sources.groqAI) {
+-    const wikiData = await fetchWikipediaMatches(competitionId);
+-    if (wikiData) {
+-      sources.wikipedia = wikiData;
+-    }
+-  }
+-
+-  return sources;
+-};
+\ No newline at end of file
+diff --git a/services/matchesService.ts b/services/matchesService.ts
+index caf7144..91087d3 100644
+--- a/services/matchesService.ts
++++ b/services/matchesService.ts
+@@ -118,7 +118,7 @@ const fetchFromFootballData = async (
+     console.log(`[FootballData] Fetching ${matchStatus} for ${competitionId}`);
+     
+     const response = await fetch(
+-      `/api/football-data?endpoint=/competitions/${competitionId}/matches?status=${matchStatus}&limit=${limit}`,
++      `/api/football-proxy?endpoint=${encodeURIComponent(`/competitions/${competitionId}/matches?status=${matchStatus}&limit=${limit}`)}`,
+       { signal: AbortSignal.timeout(10000) }
+     );
+     
+@@ -508,86 +508,24 @@ export const getUpcomingMatchesByWeek = async (): Promise<MatchResult[]> => {
+   return getUpcomingMatches();
+ };
+ 
+-// Groq import and fun fact function
+-import Groq from 'groq-sdk';
+-
+-const groq = new Groq({
+-  apiKey: process.env.NEXT_PUBLIC_GROQ_API_KEY || '',
+-  dangerouslyAllowBrowser: true,
+-});
+-
++// Fun fact of the day — generated by AI via /api/ai (cached for the whole day at the CDN)
+ export const getDailyFootballFact = async (): Promise<FootballFunFact> => {
+   const cacheKey = 'daily_football_fact';
+   const cached = getCachedData<FootballFunFact>(cacheKey);
+   if (cached) return cached.data;
+   
+   try {
+-    // If no API key or if we want to use static facts to avoid API issues
+-    if (!process.env.NEXT_PUBLIC_GROQ_API_KEY) {
+-      const staticFacts = [
+-        'The fastest hat-trick in Premier League history was scored by Sadio Mané in 2 minutes 56 seconds for Southampton against Aston Villa in 2015.',
+-        'Brazil has won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).',
+-        'The first ever football World Cup was held in 1930 in Uruguay, and was won by the host nation.',
+-        'Lionel Messi holds the record for most Ballon d\'Or awards with 8 wins.',
+-        'Real Madrid has won the UEFA Champions League a record 14 times.',
+-        'The highest scoring game in football history was 149-0 in a Madagascar league match in 2002.',
+-        'The first football club in the world was Sheffield F.C., founded in 1857 in England.',
+-        'The fastest goal in World Cup history was scored by Hakan Şükür of Turkey in 10.89 seconds in 2002.',
+-        'The oldest football competition in the world is the FA Cup, first held in 1871-72.',
+-        'Pelé is the only player to have won three World Cups (1958, 1962, 1970).',
+-        'The shortest footballer in professional history was Marcin Garuch at 4 feet 4 inches (132 cm).',
+-        'The longest football match lasted 3 hours 23 minutes between Stockport and Doncaster in 1946.',
+-        'A football is made of 32 panels - 12 pentagons and 20 hexagons.',
+-        'The most expensive football transfer ever was Neymar\'s €222 million move from Barcelona to PSG in 2017.',
+-        'The most goals scored by a player in a single calendar year is 91 by Lionel Messi in 2012.'
+-      ];
+-      
+-      const randomFact = staticFacts[Math.floor(Math.random() * staticFacts.length)];
+-      
+-      const fact: FootballFunFact = {
+-        title: 'Football Fact of the Day',
+-        description: randomFact,
+-        category: 'history',
+-        _source: 'static'
+-      };
+-      
+-      setCachedData(cacheKey, fact);
+-      return fact;
+-    }
+-    
+-    // Try with a current model
+-    const completion = await groq.chat.completions.create({
+-      messages: [
+-        {
+-          role: "system",
+-          content: "You are a football encyclopedia. Provide an interesting, verified football fact. Keep it under 200 characters. Include a category like 'history', 'records', 'players', or 'competitions'."
+-        },
+-        {
+-          role: "user",
+-          content: "Give me today's football fun fact. Make it interesting and true! Don't include any markdown or formatting, just plain text."
+-        }
+-      ],
+-      model: "llama-3.3-70b-versatile", // Current working model
+-      temperature: 0.7,
+-      max_tokens: 150,
+-    });
+-    
+-    const factText = completion.choices[0]?.message?.content || "The first football World Cup was held in 1930 in Uruguay.";
+-    
+-    // Clean up the text (remove any markdown, extra spaces)
+-    const cleanFactText = factText
+-      .replace(/[*#_`]/g, '') // Remove markdown characters
+-      .replace(/\n/g, ' ') // Replace newlines with spaces
+-      .trim();
+-    
+-    const categories = ['history', 'records', 'players', 'competitions', 'stadia', 'tactics'];
+-    const randomCategory = categories[Math.floor(Math.random() * categories.length)];
++    const day = new Date().toISOString().slice(0, 10);
++    const res = await fetch(`/api/ai?task=fact&lang=en&day=${day}`);
++    if (!res.ok) throw new Error(`fact API ${res.status}`);
++    const json = await res.json();
++    if (!json?.data?.fact) throw new Error('empty fact');
+     
+     const fact: FootballFunFact = {
+       title: 'Football Fact of the Day',
+-      description: cleanFactText,
+-      category: randomCategory,
+-      _source: 'groq-ai'
++      description: String(json.data.fact).replace(/[*#_`]/g, '').trim(),
++      category: json.data.category || 'history',
++      _source: 'ai'
+     };
+     
+     setCachedData(cacheKey, fact);
+@@ -602,7 +540,7 @@ export const getDailyFootballFact = async (): Promise<FootballFunFact> => {
+       'Brazil has won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).',
+       'The first ever football World Cup was held in 1930 in Uruguay, and was won by the host nation.',
+       'Lionel Messi holds the record for most Ballon d\'Or awards with 8 wins.',
+-      'Real Madrid has won the UEFA Champions League a record 14 times.',
++      'Real Madrid has won the UEFA Champions League more times than any other club.',
+       'The fastest goal in Premier League history was scored by Shane Long in 7.69 seconds in 2019.'
+     ];
+     
+diff --git a/services/transferService.ts b/services/transferService.ts
+deleted file mode 100644
+index 4c2e103..0000000
+--- a/services/transferService.ts
++++ /dev/null
+@@ -1,273 +0,0 @@
+-// services/transferService.ts - FIXED TO RETURN TRANSFERS
+-import Groq from 'groq-sdk';
+-
+-const groq = new Groq({
+-  apiKey: process.env.NEXT_PUBLIC_GROQ_API_KEY || '',
+-  dangerouslyAllowBrowser: true,
+-});
+-
+-export interface EnhancedTransferNews {
+-  player: string;
+-  from: string;
+-  to: string;
+-  date: string;
+-  fee: string;
+-  type: 'transfer' | 'loan' | 'free' | 'rumor';
+-  status: 'confirmed' | 'rumor' | 'completed' | 'medical';
+-  description: string;
+-  age?: number;
+-  position?: string;
+-  marketValue?: string;
+-  source: string;
+-  verified: boolean;
+-  impact: 'high' | 'medium' | 'low';
+-}
+-
+-// REAL confirmed transfers - UPDATED WITH CURRENT DATA
+-const REAL_CONFIRMED_TRANSFERS: EnhancedTransferNews[] = [
+-  {
+-    player: 'Kylian Mbappé',
+-    from: 'Paris Saint-Germain',
+-    to: 'Real Madrid',
+-    date: '2024-07-01',
+-    fee: 'Free',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Free transfer to Real Madrid after PSG contract expires',
+-    age: 25,
+-    position: 'FW',
+-    marketValue: '€180m',
+-    source: 'Official Announcement',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Jude Bellingham',
+-    from: 'Borussia Dortmund',
+-    to: 'Real Madrid',
+-    date: '2023-07-01',
+-    fee: '€103m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Record signing for Real Madrid',
+-    age: 20,
+-    position: 'MF',
+-    marketValue: '€150m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Harry Kane',
+-    from: 'Tottenham Hotspur',
+-    to: 'Bayern Munich',
+-    date: '2023-08-01',
+-    fee: '€100m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Record transfer to Bayern Munich',
+-    age: 30,
+-    position: 'FW',
+-    marketValue: '€110m',
+-    source: 'Bild',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Declan Rice',
+-    from: 'West Ham United',
+-    to: 'Arsenal',
+-    date: '2023-07-01',
+-    fee: '€116m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Record British transfer to Arsenal',
+-    age: 25,
+-    position: 'MF',
+-    marketValue: '€90m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Christopher Nkunku',
+-    from: 'RB Leipzig',
+-    to: 'Chelsea',
+-    date: '2023-07-01',
+-    fee: '€60m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Chelsea completes Nkunku signing',
+-    age: 26,
+-    position: 'FW',
+-    marketValue: '€75m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Josko Gvardiol',
+-    from: 'RB Leipzig',
+-    to: 'Manchester City',
+-    date: '2023-08-01',
+-    fee: '€90m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Record fee for a defender',
+-    age: 21,
+-    position: 'DF',
+-    marketValue: '€80m',
+-    source: 'BBC Sport',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Moisés Caicedo',
+-    from: 'Brighton',
+-    to: 'Chelsea',
+-    date: '2023-08-01',
+-    fee: '€116m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Record British transfer fee',
+-    age: 22,
+-    position: 'MF',
+-    marketValue: '€75m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Randal Kolo Muani',
+-    from: 'Eintracht Frankfurt',
+-    to: 'Paris Saint-Germain',
+-    date: '2023-09-01',
+-    fee: '€95m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'PSG completes late signing',
+-    age: 25,
+-    position: 'FW',
+-    marketValue: '€80m',
+-    source: 'L\'Equipe',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Kim Min-jae',
+-    from: 'Napoli',
+-    to: 'Bayern Munich',
+-    date: '2023-07-01',
+-    fee: '€50m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Bayern signs Korean defender',
+-    age: 27,
+-    position: 'DF',
+-    marketValue: '€60m',
+-    source: 'Bild',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Dominik Szoboszlai',
+-    from: 'RB Leipzig',
+-    to: 'Liverpool',
+-    date: '2023-07-01',
+-    fee: '€70m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Liverpool midfield signing',
+-    age: 23,
+-    position: 'MF',
+-    marketValue: '€50m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Mason Mount',
+-    from: 'Chelsea',
+-    to: 'Manchester United',
+-    date: '2023-07-01',
+-    fee: '€64m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Manchester United signing',
+-    age: 24,
+-    position: 'MF',
+-    marketValue: '€60m',
+-    source: 'BBC Sport',
+-    verified: true,
+-    impact: 'high'
+-  },
+-  {
+-    player: 'Sandro Tonali',
+-    from: 'AC Milan',
+-    to: 'Newcastle United',
+-    date: '2023-07-01',
+-    fee: '€70m',
+-    type: 'transfer',
+-    status: 'confirmed',
+-    description: 'Newcastle United signing',
+-    age: 23,
+-    position: 'MF',
+-    marketValue: '€50m',
+-    source: 'Sky Sports',
+-    verified: true,
+-    impact: 'high'
+-  }
+-];
+-
+-export const fetchEnhancedTransferNews = async (limit: number = 12): Promise<EnhancedTransferNews[]> => {
+-  const cacheKey = `real_transfers_${limit}`;
+-  
+-  // Check cache
+-  if (typeof window !== 'undefined') {
+-    try {
+-      const cached = localStorage.getItem(cacheKey);
+-      if (cached) {
+-        const { data, timestamp } = JSON.parse(cached);
+-        if (Date.now() - timestamp < 6 * 60 * 60 * 1000) {
+-          console.log(`[Transfers] Returning ${data.length} transfers from cache`);
+-          return data;
+-        }
+-      }
+-    } catch (error) {
+-      console.log('[Transfers] Cache error:', error);
+-    }
+-  }
+-  
+-  try {
+-    // ALWAYS return transfers, don't filter by year
+-    const transfers = [...REAL_CONFIRMED_TRANSFERS]
+-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+-      .slice(0, limit);
+-    
+-    console.log(`[Transfers] Returning ${transfers.length} transfers`);
+-    
+-    // Cache results
+-    if (typeof window !== 'undefined' && transfers.length > 0) {
+-      try {
+-        localStorage.setItem(cacheKey, JSON.stringify({
+-          data: transfers,
+-          timestamp: Date.now()
+-        }));
+-      } catch (error) {
+-        console.log('[Transfers] Cache write error:', error);
+-      }
+-    }
+-    
+-    return transfers;
+-    
+-  } catch (error) {
+-    console.log('[Transfers] Error:', error);
+-    
+-    // Return transfers even if there's an error
+-    return REAL_CONFIRMED_TRANSFERS.slice(0, limit);
+-  }
+-};
+-
+-export default {
+-  fetchEnhancedTransferNews
+-};
+\ No newline at end of file
+-- 
+2.43.0
+

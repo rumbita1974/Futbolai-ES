@@ -203,7 +203,7 @@ export default function HighlightsPage() {
             <div className="mt-3 flex justify-between items-center">
               <span className="text-sm text-gray-400">{funFact.category}</span>
               <span className="text-xs text-gray-500">
-                {funFact._source === 'groq-ai' ? '🤖 AI Generated' : 
+                {funFact._source === 'ai' ? '🤖 AI Generated' : 
                  funFact._source === 'static' ? '📚 Historical Fact' : '📊 Verified Fact'}
               </span>
             </div>

@@ -1,7 +1,6 @@
-// services/groqService.ts - DYNAMIC AI-POWERED SOLUTION
-// Uses: AI fuzzy matching + Multiple API sources + Smart fallbacks
-
-import Groq from 'groq-sdk';
+// services/groqService.ts — AI search via the server route /api/ai (Groq free tier).
+// The Groq key now lives only on the server (GROQ_API_KEY), never in the browser.
+// Nothing secret is shipped to the browser any more.
 
 // Types
 export interface Player {
@@ -17,6 +16,10 @@ export interface Player {
   internationalGoals?: number;
   majorAchievements: string[];
   careerSummary: string;
+  preferredPosition?: string;
+  preferredFoot?: string;
+  careerTimeline?: Array<{ team: string; years: string; appearances?: number; goals?: number }>;
+  latestTransfer?: { fromTeam: string; toTeam: string; date: string; fee: string };
   _source?: string;
   _lastVerified?: string;
   _imageUrl?: string;
@@ -34,6 +37,7 @@ export interface Team {
   foundedYear?: number;
   website?: string;
   venue?: string;
+  summary?: string;
   majorAchievements: {
     worldCup?: string[];
     international?: string[];
@@ -65,222 +69,173 @@ export interface GROQSearchResponse {
     correctedQuery?: string;
   };
 }
+export type SearchResponse = GROQSearchResponse;
 
 // ============================================================================
 // CONFIGURATION
 // ============================================================================
 
-const CURRENT_SEASON = '2024/2025';
-const SEASON_YEAR = '2024';
+// Season rolls over in July: Dec 2026 -> "2026/2027"
+const now = new Date();
+const seasonStart = now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
+const CURRENT_SEASON = `${seasonStart}/${seasonStart + 1}`;
+const SEASON_YEAR = String(now.getFullYear());
 const CACHE_TTL = 30 * 60 * 1000;
-
-const groq = new Groq({
-  apiKey: process.env.NEXT_PUBLIC_GROQ_API_KEY || '',
-  dangerouslyAllowBrowser: true,
-});
 
 const cache = new Map<string, { data: GROQSearchResponse; timestamp: number }>();
 
-// List of common player names (to auto-detect player vs team)
-const COMMON_PLAYER_NAMES = [
-  'messi', 'ronaldo', 'vinicius', 'vini', 'lamine', 'yamal', 'mbappe', 'mbappé',
-  'haaland', 'neymar', 'salah', 'lewandowski', 'de bruyne', 'bellingham', 'pedri',
-  'gavi', 'musiala', 'wirtz', 'havertz', 'sane', 'kroos', 'modric', 'valverde',
-  'camavinga', 'tchouameni', 'rodrygo', 'raphinha', 'dembele', 'griezmann',
-  'kane', 'son', 'van dijk', 'salah', 'mane', 'ribery', 'robben', 'muller',
-  'ramos', 'pique', 'puyol', 'xavi', 'iniesta', 'busquets', 'alba', 'alves',
-  'mendy', 'walker', 'stones', 'dias', 'gvardiol', 'kimmich', 'goretzka'
-];
-
 // ============================================================================
-// AI-POWERED TEAM/PLAYER NAME CORRECTION & DISAMBIGUATION
+// AI (via /api/ai)
 // ============================================================================
 
-async function correctQueryWithAI(query: string): Promise<{
-  corrected: string;
-  type: 'club' | 'national' | 'player';
-  confidence: number;
+interface LookupResult {
+  kind: 'player' | 'club' | 'national' | 'unknown';
+  name: string;
   country?: string;
-}> {
-  console.log(`🤖 [AI] Analyzing query: "${query}"`);
-  
-  const systemPrompt = `You are a football database expert. Analyze the query and return a JSON object.
+  confidence: number;
+  player?: {
+    position: string;
+    preferredPosition?: string;
+    preferredFoot?: string;
+    currentTeam: string;
+    birthDate?: string;
+    nationality: string;
+    careerGoals?: number | null;
+    careerAssists?: number | null;
+    internationalAppearances?: number | null;
+    internationalGoals?: number | null;
+    majorAchievements?: string[];
+    careerSummary: string;
+    careerTimeline?: Array<{ team: string; years: string }>;
+    latestTransfer?: { fromTeam: string; toTeam: string; date: string; fee: string };
+  };
+  team?: {
+    coach: string;
+    stadium?: string;
+    foundedYear?: number | null;
+    summary: string;
+    worldCup?: string[];
+    continental?: string[];
+    domestic?: string[];
+    international?: string[];
+  };
+}
 
-RULES:
-1. Determine if it's a club, national team, or player
-2. Correct any misspellings
-3. For ambiguous names like "Barcelona", determine if the user likely means FC Barcelona (Spain) vs Barcelona SC (Ecuador)
-4. For national teams, return the standard FIFA country name
-5. For players, return the full name
-
-Return ONLY valid JSON in this format:
-{"corrected": "official name", "type": "club or national or player", "confidence": 0-100, "country": "country name if applicable"}
-
-Examples:
-- "barca" -> {"corrected": "FC Barcelona", "type": "club", "confidence": 95, "country": "Spain"}
-- "real madird" -> {"corrected": "Real Madrid", "type": "club", "confidence": 95, "country": "Spain"}
-- "brazil" -> {"corrected": "Brazil", "type": "national", "confidence": 100, "country": "Brazil"}
-- "messi" -> {"corrected": "Lionel Messi", "type": "player", "confidence": 100, "country": "Argentina"}
-- "vini" -> {"corrected": "Vinícius Júnior", "type": "player", "confidence": 95, "country": "Brazil"}
-- "lamine" -> {"corrected": "Lamine Yamal", "type": "player", "confidence": 95, "country": "Spain"}`;
-
+async function callAI<T>(params: Record<string, string>): Promise<T | null> {
   try {
-    const completion = await groq.chat.completions.create({
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: query }
-      ],
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.1,
-      max_tokens: 150,
-    });
-
-    const result = completion.choices[0]?.message?.content?.trim() || '';
-    const jsonMatch = result.match(/\{[\s\S]*\}/);
-    
-    if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]);
-      console.log(`🤖 [AI] Result:`, parsed);
-      return {
-        corrected: parsed.corrected,
-        type: parsed.type,
-        confidence: parsed.confidence,
-        country: parsed.country
-      };
+    const res = await fetch(`/api/ai?${new URLSearchParams(params).toString()}`);
+    if (!res.ok) {
+      console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+      return null;
     }
-    
-    return { corrected: query, type: 'club', confidence: 50 };
-    
-  } catch (error) {
-    console.error('[AI] Error:', error);
-    return { corrected: query, type: 'club', confidence: 50 };
+    const json = await res.json();
+    return (json?.data as T) ?? null;
+  } catch (err) {
+    console.error('[AI] request failed', err);
+    return null;
   }
+}
+
+const orUndef = (n: number | null | undefined) => (typeof n === 'number' ? n : undefined);
+
+function playerFromLookup(l: LookupResult): Player {
+  const p = l.player!;
+  return {
+    name: l.name,
+    position: p.position || 'Unknown',
+    preferredPosition: p.preferredPosition,
+    preferredFoot: p.preferredFoot && p.preferredFoot !== 'Unknown' ? p.preferredFoot : undefined,
+    currentTeam: p.currentTeam || 'Unknown',
+    nationality: p.nationality || l.country || '',
+    age: p.birthDate ? calculateAge(p.birthDate) : undefined,
+    careerGoals: orUndef(p.careerGoals),
+    careerAssists: orUndef(p.careerAssists),
+    internationalAppearances: orUndef(p.internationalAppearances),
+    internationalGoals: orUndef(p.internationalGoals),
+    majorAchievements: p.majorAchievements || [],
+    careerSummary: p.careerSummary || '',
+    careerTimeline: p.careerTimeline?.length ? p.careerTimeline : undefined,
+    latestTransfer: p.latestTransfer?.toTeam ? p.latestTransfer : undefined,
+    _source: 'AI',
+    _lastVerified: new Date().toISOString(),
+  };
+}
+
+function achievementsFromLookup(l: LookupResult | null): Team['majorAchievements'] {
+  const t = l?.team;
+  return {
+    worldCup: t?.worldCup || [],
+    international: t?.international || [],
+    continental: t?.continental || [],
+    domestic: t?.domestic || [],
+  };
+}
+
+async function generateAISquad(teamName: string, teamType: 'club' | 'national', language: string): Promise<Player[]> {
+  const res = await callAI<{ players: Array<{ name: string; position: string; nationality?: string; age?: number | null }> }>({
+    task: 'squad',
+    team: teamName,
+    type: teamType,
+    lang: language,
+  });
+  return (res?.players || []).map((p) => ({
+    name: p.name,
+    position: p.position || 'Unknown',
+    nationality: p.nationality || '',
+    age: orUndef(p.age),
+    currentTeam: teamName,
+    majorAchievements: [],
+    careerSummary: `${p.name} plays for ${teamName}.`,
+    _source: 'AI Generated',
+    _lastVerified: new Date().toISOString(),
+  }));
+}
+
+function meta(extra: Partial<NonNullable<GROQSearchResponse['_metadata']>>): GROQSearchResponse['_metadata'] {
+  return { source: 'AI', confidence: 0, season: CURRENT_SEASON, verified: false, hasSquad: false, ...extra };
 }
 
 // ============================================================================
 // PLAYER SEARCH
 // ============================================================================
 
-async function searchPlayer(query: string): Promise<GROQSearchResponse> {
-  console.log(`👤 [PLAYER SEARCH] "${query}"`);
-  
-  const systemPrompt = `You are a football database expert. Provide detailed information about the football player "${query}".
-
-Return a JSON object with this exact structure:
-{
-  "name": "Full player name",
-  "position": "Position (e.g., Forward, Midfielder, Defender, Goalkeeper)",
-  "currentTeam": "Current club",
-  "age": number,
-  "nationality": "Country",
-  "careerGoals": number or null,
-  "careerAssists": number or null,
-  "internationalAppearances": number or null,
-  "internationalGoals": number or null,
-  "majorAchievements": ["Achievement 1", "Achievement 2"],
-  "careerSummary": "Brief summary of their career"
-}
-
-If you don't know the player, return null.`;
-
-  try {
-    const completion = await groq.chat.completions.create({
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: query }
-      ],
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.3,
-      max_tokens: 600,
-    });
-
-    const result = completion.choices[0]?.message?.content?.trim() || '';
-    const jsonMatch = result.match(/\{[\s\S]*\}/);
-    
-    if (jsonMatch) {
-      const playerData = JSON.parse(jsonMatch[0]);
-      if (playerData && playerData.name) {
-        const player: Player = {
-          name: playerData.name,
-          position: playerData.position || 'Unknown',
-          nationality: playerData.nationality || '',
-          age: playerData.age,
-          currentTeam: playerData.currentTeam || 'Unknown',
-          careerGoals: playerData.careerGoals,
-          careerAssists: playerData.careerAssists,
-          internationalAppearances: playerData.internationalAppearances,
-          internationalGoals: playerData.internationalGoals,
-          majorAchievements: playerData.majorAchievements || [],
-          careerSummary: playerData.careerSummary || `${playerData.name} is a football player.`,
-          _source: 'AI Search',
-          _lastVerified: new Date().toISOString()
-        };
-        
-        return {
-          players: [player],
-          teams: [],
-          youtubeQuery: `${playerData.name} highlights ${SEASON_YEAR}`,
-          _metadata: {
-            source: 'AI Player Search',
-            confidence: 85,
-            season: CURRENT_SEASON,
-            verified: false,
-            hasSquad: false
-          }
-        };
-      }
-    }
-    
-    // Fallback: try to get player from Wikipedia
-    const wikiPlayer = await searchPlayerFromWikipedia(query);
-    if (wikiPlayer) {
-      return {
-        players: [wikiPlayer],
-        teams: [],
-        youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
-        _metadata: {
-          source: 'Wikipedia',
-          confidence: 70,
-          season: CURRENT_SEASON,
-          verified: false,
-          hasSquad: false
-        }
-      };
-    }
-    
+async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[]): Promise<GROQSearchResponse> {
+  if (lookup?.kind === 'player' && lookup.player) {
+    const player = playerFromLookup(lookup);
     return {
-      players: [],
+      players: [player],
       teams: [],
-      youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
-      error: `Player "${query}" not found.`,
-      _metadata: {
-        source: 'Not Found',
-        confidence: 0,
-        season: CURRENT_SEASON,
-        verified: false,
-        hasSquad: false
-      }
-    };
-    
-  } catch (error) {
-    console.error('[PLAYER SEARCH] Error:', error);
-    return {
-      players: [],
-      teams: [],
-      youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
-      error: 'Error searching for player.',
-      _metadata: {
-        source: 'Error',
-        confidence: 0,
-        season: CURRENT_SEASON,
-        verified: false,
-        hasSquad: false
-      }
+      youtubeQuery: `${player.name} highlights ${SEASON_YEAR}`,
+      _metadata: meta({
+        confidence: lookup.confidence,
+        warning: 'AI-generated profile — figures may be out of date.',
+        verificationSteps: steps,
+        originalQuery: query,
+        correctedQuery: lookup.name !== query ? lookup.name : undefined,
+      }),
     };
   }
+
+  steps.push('📚 Trying Wikipedia...');
+  const wikiPlayer = await searchPlayerFromWikipedia(lookup?.name || query);
+  if (wikiPlayer) {
+    return {
+      players: [wikiPlayer],
+      teams: [],
+      youtubeQuery: `${wikiPlayer.name} highlights ${SEASON_YEAR}`,
+      _metadata: meta({ source: 'Wikipedia', confidence: 70, verificationSteps: steps, originalQuery: query }),
+    };
+  }
+
+  return {
+    players: [],
+    teams: [],
+    youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
+    error: `Player "${query}" not found.`,
+    _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
+  };
 }
 
-// Wikipedia fallback for players
 async function searchPlayerFromWikipedia(query: string): Promise<Player | null> {
   try {
     // Try with the query as-is
@@ -356,18 +311,13 @@ async function searchPlayerFromWikipedia(query: string): Promise<Player | null> 
 // ============================================================================
 
 async function searchFootballDataAPI(teamName: string, country?: string): Promise<{ team: Team; players: Player[] } | null> {
-  const API_KEY = process.env.FOOTBALL_DATA_API_KEY || process.env.NEXT_PUBLIC_FOOTBALL_DATA_API_KEY;
-  
-  if (!API_KEY) {
-    console.warn('[Football Data API] No API key');
-    return null;
-  }
+  // The key lives on the server (football-proxy route); the browser never needs it.
 
   try {
     console.log(`📡 [Football Data API] Searching: ${teamName}`);
     
     const searchResponse = await fetch(
-      `/api/football-proxy?endpoint=/teams?limit=50`
+      `/api/football-proxy?endpoint=${encodeURIComponent('/teams?limit=500')}`
     );
     
     if (!searchResponse.ok) return null;
@@ -575,225 +525,6 @@ async function searchBSDAPI(teamName: string, teamType: 'club' | 'national'): Pr
   }
 }
 
-// ============================================================================
-// AI-POWERED FALLBACK - Generate realistic squad using AI
-// ============================================================================
-
-async function generateAISquad(teamName: string, teamType: 'club' | 'national'): Promise<Player[]> {
-  console.log(`🤖 [AI] Generating realistic squad for: ${teamName}`);
-  
-  const systemPrompt = `You are a football database expert. Generate a realistic current squad for ${teamName} ${teamType === 'national' ? 'national team' : 'football club'}.
-  
-Return ONLY a JSON array of 15-20 players with this exact structure:
-[
-  {"name": "Player Name", "position": "Goalkeeper/Defender/Midfielder/Forward", "nationality": "Country", "age": number}
-]
-
-Use real current players. For clubs, use their actual squad. For national teams, use their current call-ups.`;
-
-  try {
-    const completion = await groq.chat.completions.create({
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: `Generate squad for ${teamName}` }
-      ],
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.3,
-      max_tokens: 1000,
-    });
-
-    const result = completion.choices[0]?.message?.content?.trim() || '';
-    const jsonMatch = result.match(/\[[\s\S]*\]/);
-    
-    if (jsonMatch) {
-      const players = JSON.parse(jsonMatch[0]);
-      return players.map((p: any) => ({
-        name: p.name,
-        position: p.position || 'Unknown',
-        nationality: p.nationality || '',
-        age: p.age,
-        currentTeam: teamName,
-        majorAchievements: [],
-        careerSummary: `${p.name} plays for ${teamName}.`,
-        _source: 'AI Generated',
-        _lastVerified: new Date().toISOString()
-      }));
-    }
-    
-    return [];
-    
-  } catch (error) {
-    console.error('[AI] Squad generation error:', error);
-    return [];
-  }
-}
-
-// ============================================================================
-// FETCH ACHIEVEMENTS FROM WIKIPEDIA (Dynamic)
-// ============================================================================
-
-async function fetchAchievementsFromWikipedia(teamName: string): Promise<Team['majorAchievements']> {
-  try {
-    const response = await fetch(
-      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(teamName.replace(' ', '_'))}`
-    );
-    
-    if (!response.ok) return { worldCup: [], international: [], continental: [], domestic: [] };
-    
-    const data = await response.json();
-    const extract = data.extract || '';
-    
-    const achievements: Team['majorAchievements'] = {
-      worldCup: [],
-      international: [],
-      continental: [],
-      domestic: []
-    };
-    
-    if (extract.includes('World Cup') || extract.includes('FIFA World Cup')) {
-      const years = extract.match(/\b(19|20)\d{2}\b/g);
-      if (years) achievements.worldCup = [...new Set(years)];
-    }
-    
-    if (extract.includes('Champions League') || extract.includes('Copa América') || extract.includes('European Championship')) {
-      achievements.international = [extract.match(/[^.]*?(?:Champions League|Copa América|European Championship)[^.]*\./)?.[0] || ''];
-    }
-    
-    if (extract.includes('La Liga') || extract.includes('Premier League') || extract.includes('Bundesliga')) {
-      achievements.domestic = [extract.match(/[^.]*?(?:La Liga|Premier League|Bundesliga|Serie A|Ligue 1)[^.]*\./)?.[0] || ''];
-    }
-    
-    return achievements;
-    
-  } catch (error) {
-    console.error('[Wikipedia] Error fetching achievements:', error);
-    return { worldCup: [], international: [], continental: [], domestic: [] };
-  }
-}
-
-// ============================================================================
-// MAIN SEARCH FUNCTION (Dynamic - No Hardcoding)
-// ============================================================================
-
-async function searchTeam(query: string): Promise<GROQSearchResponse> {
-  console.log(`🔍 [TEAM SEARCH] "${query}"`);
-  
-  const verificationSteps: string[] = [];
-  verificationSteps.push(`Original query: "${query}"`);
-  
-  // Step 1: AI-powered name correction
-  verificationSteps.push('🤖 AI analyzing query...');
-  const aiResult = await correctQueryWithAI(query);
-  const searchQuery = aiResult.corrected;
-  const queryType = aiResult.type;
-  verificationSteps.push(`✅ AI identified: ${searchQuery} (${queryType})`);
-  
-  // If AI detected it's a player, handle differently
-  if (queryType === 'player') {
-    verificationSteps.push('👤 Handling as player search...');
-    const playerResult = await searchPlayer(searchQuery);
-    playerResult._metadata = {
-      ...playerResult._metadata,
-      verificationSteps,
-      originalQuery: query,
-      correctedQuery: searchQuery !== query ? searchQuery : undefined
-    };
-    return playerResult;
-  }
-  
-  let result: { team: Team; players: Player[] } | null = null;
-  let source = '';
-  
-  // Step 2: Try Football Data API first (best for clubs)
-  verificationSteps.push('📡 Trying Football Data API...');
-  result = await searchFootballDataAPI(searchQuery, aiResult.country);
-  if (result) {
-    source = 'Football Data API';
-    verificationSteps.push(`✅ Found via Football Data API`);
-  }
-  
-  // Step 3: Try BSD API as fallback
-  if (!result) {
-    verificationSteps.push('📡 Trying BSD API...');
-    const teamType = aiResult.type === 'national' ? 'national' : 'club';
-    result = await searchBSDAPI(searchQuery, teamType);
-    if (result) {
-      source = 'BSD API';
-      verificationSteps.push(`✅ Found via BSD API`);
-    }
-  }
-  
-  // Step 4: If found but no players, generate using AI
-  if (result && result.players.length === 0) {
-    verificationSteps.push('🤖 No squad data, generating with AI...');
-    const aiPlayers = await generateAISquad(result.team.name, result.team.type);
-    result.players = aiPlayers;
-    if (aiPlayers.length > 0) {
-      verificationSteps.push(`✅ AI generated ${aiPlayers.length} players`);
-    }
-  }
-  
-  // Step 5: Fetch achievements from Wikipedia
-  if (result) {
-    verificationSteps.push('📚 Fetching achievements from Wikipedia...');
-    const achievements = await fetchAchievementsFromWikipedia(result.team.name);
-    result.team.majorAchievements = achievements;
-    verificationSteps.push(`✅ Achievements retrieved`);
-  }
-  
-  // Step 6: Return result or error
-  if (result) {
-    return {
-      players: result.players,
-      teams: [result.team],
-      youtubeQuery: `${result.team.name} highlights ${SEASON_YEAR}`,
-      _metadata: {
-        source,
-        confidence: 85,
-        season: CURRENT_SEASON,
-        verified: true,
-        hasSquad: result.players.length > 0,
-        squadCount: result.players.length,
-        verificationSteps,
-        originalQuery: query,
-        correctedQuery: searchQuery !== query ? searchQuery : undefined
-      }
-    };
-  }
-  
-  // Ultimate fallback - AI generates everything
-  verificationSteps.push('🤖 No API data, generating complete team with AI...');
-  const aiTeam: Team = {
-    name: searchQuery,
-    type: aiResult.type === 'national' ? 'national' : 'club',
-    country: aiResult.country || '',
-    currentCoach: 'Information not available',
-    majorAchievements: {},
-    _source: 'AI Generated',
-    _verified: false,
-    _confidence: 40
-  };
-  
-  const aiPlayers = await generateAISquad(searchQuery, aiResult.type === 'national' ? 'national' : 'club');
-  
-  return {
-    players: aiPlayers,
-    teams: [aiTeam],
-    youtubeQuery: `${searchQuery} highlights ${SEASON_YEAR}`,
-    _metadata: {
-      source: 'AI Generated',
-      confidence: 40,
-      season: CURRENT_SEASON,
-      verified: false,
-      hasSquad: aiPlayers.length > 0,
-      squadCount: aiPlayers.length,
-      warning: 'Team data generated by AI - may not be accurate',
-      verificationSteps,
-      originalQuery: query,
-      correctedQuery: searchQuery !== query ? searchQuery : undefined
-    }
-  };
-}
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -815,52 +546,165 @@ function calculateAge(dateOfBirth: string): number | undefined {
   }
 }
 
+
+// ============================================================================
+// MAIN SEARCH (one AI call, then verified APIs for squads)
+// ============================================================================
+
+async function searchEntity(query: string, mode: 'player' | 'team', language: string): Promise<GROQSearchResponse> {
+  const steps: string[] = [`Original query: "${query}"`, '🤖 AI identifying query...'];
+
+  // Single AI call: classification + profile data
+  const lookup = await callAI<LookupResult>({ task: 'lookup', q: query.trim().toLowerCase(), mode, lang: language });
+
+  if (lookup) steps.push(`✅ Identified: ${lookup.name} (${lookup.kind})`);
+  else steps.push('⚠️ AI unavailable, falling back to data APIs');
+
+  if (lookup?.kind === 'unknown') {
+    return {
+      players: [],
+      teams: [],
+      youtubeQuery: `${query} football`,
+      error: `No football player or team found for "${query}".`,
+      _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
+    };
+  }
+
+  const isPlayer = lookup ? lookup.kind === 'player' : mode === 'player';
+  if (isPlayer) return searchPlayer(query, lookup, steps);
+
+  const name = lookup?.name || query;
+  const teamType: 'club' | 'national' = lookup?.kind === 'national' ? 'national' : 'club';
+  let result: { team: Team; players: Player[] } | null = null;
+  let source = '';
+
+  // Verified squad data first
+  steps.push('📡 Trying Football Data API...');
+  result = await searchFootballDataAPI(name, lookup?.country);
+  if (result) source = 'Football Data API';
+
+  if (!result) {
+    steps.push('📡 Trying BSD API...');
+    result = await searchBSDAPI(name, teamType);
+    if (result) source = 'BSD API';
+  }
+
+  if (result) {
+    steps.push(`✅ Found via ${source}`);
+    const t = result.team;
+    // Fill gaps from the AI lookup (coach, summary, honours) — no extra call
+    if (lookup?.team) {
+      if (!t.currentCoach || t.currentCoach === 'Information not available') t.currentCoach = lookup.team.coach;
+      if (!t.stadium || t.stadium.startsWith('Venue ID')) t.stadium = lookup.team.stadium || t.stadium;
+      if (!t.foundedYear) t.foundedYear = orUndef(lookup.team.foundedYear);
+      t.summary = lookup.team.summary;
+      t.majorAchievements = achievementsFromLookup(lookup);
+    }
+    if (result.players.length === 0) {
+      steps.push('🤖 No squad data, asking AI...');
+      result.players = await generateAISquad(t.name, t.type, language);
+    }
+    return {
+      players: result.players,
+      teams: [t],
+      youtubeQuery: `${t.name} highlights ${SEASON_YEAR}`,
+      _metadata: meta({
+        source,
+        confidence: 85,
+        verified: true,
+        hasSquad: result.players.length > 0,
+        squadCount: result.players.length,
+        verificationSteps: steps,
+        originalQuery: query,
+        correctedQuery: name !== query ? name : undefined,
+      }),
+    };
+  }
+
+  if (!lookup) {
+    return {
+      players: [],
+      teams: [],
+      youtubeQuery: `${query} football`,
+      error: 'Search is temporarily unavailable. Please try again.',
+      _metadata: meta({ source: 'Error', verificationSteps: steps, originalQuery: query }),
+    };
+  }
+
+  // No API data: build the team from AI
+  steps.push('🤖 No API data, using AI for team and squad...');
+  const aiTeam: Team = {
+    name,
+    type: teamType,
+    country: lookup.country || '',
+    currentCoach: lookup.team?.coach || 'Information not available',
+    stadium: lookup.team?.stadium,
+    foundedYear: orUndef(lookup.team?.foundedYear),
+    summary: lookup.team?.summary,
+    majorAchievements: achievementsFromLookup(lookup),
+    _source: 'AI',
+    _verified: false,
+    _confidence: lookup.confidence,
+  };
+  const aiPlayers = await generateAISquad(name, teamType, language);
+
+  return {
+    players: aiPlayers,
+    teams: [aiTeam],
+    youtubeQuery: `${name} highlights ${SEASON_YEAR}`,
+    _metadata: meta({
+      confidence: lookup.confidence,
+      hasSquad: aiPlayers.length > 0,
+      squadCount: aiPlayers.length,
+      warning: 'Team data generated by AI — may not be accurate',
+      verificationSteps: steps,
+      originalQuery: query,
+      correctedQuery: name !== query ? name : undefined,
+    }),
+  };
+}
+
 // ============================================================================
 // EXPORTED FUNCTIONS
 // ============================================================================
 
-export const searchWithGROQ = async (
-  query: string, 
-  language: string = 'en', 
-  bustCache: boolean = false, 
+export const searchFootball = async (
+  query: string,
+  language: string = 'en',
+  bustCache: boolean = false,
   isTeamSearch: boolean = true
 ): Promise<GROQSearchResponse> => {
-  
-  console.log(`🔍 [GROQ SERVICE] Search: "${query}" | Team Mode: ${isTeamSearch}`);
-  
-  const cacheKey = `${query}_${isTeamSearch}_${language}`;
-  
+  const mode = isTeamSearch ? 'team' : 'player';
+  const cacheKey = `${query.trim().toLowerCase()}_${mode}_${language}`;
+
   if (!bustCache && cache.has(cacheKey)) {
     const cached = cache.get(cacheKey)!;
-    if (Date.now() - cached.timestamp < CACHE_TTL) {
-      console.log(`📦 [CACHE] Using cached result`);
-      return cached.data;
-    }
+    if (Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
   }
-  
+
   try {
-    const result = await searchTeam(query);
-    cache.set(cacheKey, { data: result, timestamp: Date.now() });
+    const result = await searchEntity(query, mode, language);
+    if (!result.error) cache.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
   } catch (error: any) {
-    console.error('[GROQ] Search error:', error);
+    console.error('[Search] error:', error);
     return {
       players: [],
       teams: [],
       youtubeQuery: `${query} football`,
       error: 'Search failed. Please try again.',
-      _metadata: { source: 'Error', confidence: 0, season: CURRENT_SEASON, verified: false, hasSquad: false }
+      _metadata: meta({ source: 'Error' }),
     };
   }
 };
 
-export const getHistoricalPlayers = async (): Promise<Player[]> => {
-  return [];
-};
+// Backwards-compatible name used by app/page.tsx and app/teams/page.tsx
+export const searchWithGROQ = searchFootball;
+
+export const getHistoricalPlayers = async (): Promise<Player[]> => [];
 
 export const clearSearchCache = () => {
   cache.clear();
-  console.log('🧹 Cache cleared');
 };
 
 export const getCurrentSeason = () => CURRENT_SEASON;
