@@ -4,7 +4,7 @@
 import { useState, useEffect } from 'react';
 import { searchYouTubeHighlights, YouTubeVideo } from '@/services/youtubeService';
 import { Player, Team } from '@/services/groqService';
-import { getDataSourceInfo } from '@/services/groqService';
+import { useTranslation } from '@/hooks/useTranslation';
 
 interface EnhancedResultsProps {
   players: Player[];
@@ -118,6 +118,22 @@ export default function EnhancedSearchResults({
   const [expandedPlayer, setExpandedPlayer] = useState<string | null>(null);
   const [expandedTeam, setExpandedTeam] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
+  const { language } = useTranslation();
+  const tr = (en: string, es: string) => (language === 'es' ? es : en);
+  // Positions come from Wikipedia in English: show them in Spanish on the Spanish site
+  const POS_ES: Record<string, string> = {
+    goalkeeper: 'Portero', defender: 'Defensa', midfielder: 'Centrocampista', forward: 'Delantero',
+    striker: 'Delantero centro', 'centre-forward': 'Delantero centro', 'center forward': 'Delantero centro',
+    winger: 'Extremo', 'left winger': 'Extremo izquierdo', 'right winger': 'Extremo derecho',
+    'centre-back': 'Defensa central', 'center-back': 'Defensa central', 'full-back': 'Lateral',
+    'left-back': 'Lateral izquierdo', 'right-back': 'Lateral derecho', 'attacking midfielder': 'Mediapunta',
+    'defensive midfielder': 'Mediocentro defensivo', 'central midfielder': 'Mediocentro',
+  };
+  const pos = (p?: string) => {
+    if (!p) return '';
+    if (language !== 'es') return p;
+    return p.split(/\s*[\/,]\s*/).map((part) => POS_ES[part.trim().toLowerCase()] || part).join(' / ');
+  };
   
   // Handle hydration - only render after mount
   useEffect(() => {
@@ -192,7 +208,7 @@ export default function EnhancedSearchResults({
           setYoutubeVideos(Array.isArray(result.videos) ? result.videos : []);
         }
       } catch (error) {
-        setVideoError('Failed to load videos');
+        setVideoError(tr('Failed to load videos', 'No se pudieron cargar los vídeos'));
       } finally {
         setLoadingVideos(false);
       }
@@ -432,7 +448,7 @@ export default function EnhancedSearchResults({
                           ? 'bg-red-100 text-red-700' 
                           : 'bg-blue-100 text-blue-700'
                       }`}>
-                        {isNational ? '🏆 National Team' : '⚽ Football Club'}
+                        {isNational ? tr('🏆 National Team', '🏆 Selección nacional') : tr('⚽ Football Club', '⚽ Club de fútbol')}
                       </span>
                       
                       <span className="px-3 py-1 bg-gray-100 text-gray-700 rounded-full text-sm font-medium">
@@ -446,7 +462,7 @@ export default function EnhancedSearchResults({
                       
                       {team.foundedYear && (
                         <span className="px-3 py-1 bg-yellow-100 text-yellow-700 rounded-full text-sm font-medium">
-                          📅 Founded: {team.foundedYear}
+                          📅 {tr('Founded', 'Fundado')}: {team.foundedYear}
                         </span>
                       )}
                     </div>
@@ -458,7 +474,7 @@ export default function EnhancedSearchResults({
                           <div className="flex items-center gap-3">
                             <span className="text-2xl">🏆</span>
                             <div>
-                              <span className="text-xs text-gray-600 block">FIFA World Ranking</span>
+                              <span className="text-xs text-gray-600 block">{tr('FIFA World Ranking', 'Ranking FIFA')}</span>
                               <span className="text-xl font-bold text-red-600">#{fifaRanking}</span>
                             </div>
                           </div>
@@ -487,7 +503,7 @@ export default function EnhancedSearchResults({
                       >
                         <div className="flex items-center justify-between text-gray-700 hover:text-blue-600 transition">
                           <h3 className="text-lg font-semibold flex items-center gap-2">
-                            <span>📋</span> Team Summary
+                            <span>📋</span> {tr('Team Summary', 'Resumen del equipo')}
                           </h3>
                           <span>{isExpanded ? '▲' : '▼'}</span>
                         </div>
@@ -496,10 +512,12 @@ export default function EnhancedSearchResults({
                       {isExpanded && (
                         <div className="mt-3 bg-gray-50 rounded-lg p-5 border border-gray-200">
                           <p className="text-gray-700 leading-relaxed">
-                            {team.name} is a {isNational ? 'national team' : 'football club'} from {team.country || 'their home country'}.
-                            {team.foundedYear && ` Founded in ${team.foundedYear}.`}
-                            {` Currently managed by ${managerName}.`}
-                            {team.stadium && !/^various/i.test(team.stadium) && ` Home matches are played at ${team.stadium}.`}
+                            {language === 'es'
+                              ? `${team.name}: ${isNational ? 'selección nacional' : 'club de fútbol'} de ${team.country || 'su país'}.`
+                              : `${team.name} is a ${isNational ? 'national team' : 'football club'} from ${team.country || 'their home country'}.`}
+                            {team.foundedYear && tr(` Founded in ${team.foundedYear}.`, ` Fundado en ${team.foundedYear}.`)}
+                            {tr(` Currently managed by ${managerName}.`, ` Entrenador actual: ${managerName}.`)}
+                            {team.stadium && !/^various/i.test(team.stadium) && tr(` Home matches are played at ${team.stadium}.`, ` Juega como local en ${team.stadium}.`)}
                           </p>
                           {team.summary && (
                             <p className="text-gray-700 leading-relaxed mt-3">{team.summary}</p>
@@ -508,7 +526,7 @@ export default function EnhancedSearchResults({
                           {/* Achievement Summary */}
                           {Object.values(achievements).flat().length > 0 && (
                             <div className="mt-4 pt-4 border-t border-gray-200">
-                              <p className="text-sm font-medium text-gray-600 mb-2">🏆 Major Achievements:</p>
+                              <p className="text-sm font-medium text-gray-600 mb-2">{tr('🏆 Major Achievements:', '🏆 Títulos principales:')}</p>
                               <div className="flex flex-wrap gap-2">
                                 {achievements.worldCup?.map((a, i) => (
                                   <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `FIFA World Cup ${a}` : a}</span>
@@ -534,13 +552,13 @@ export default function EnhancedSearchResults({
                 {/* Current squad (from Wikipedia / football-data) */}
                 {idx === 0 && safePlayers.length > 0 && (
                   <div className="mt-6 pt-4 border-t border-gray-200">
-                    <p className="text-sm font-medium text-gray-600 mb-3">👥 Current squad ({safePlayers.length})</p>
+                    <p className="text-sm font-medium text-gray-600 mb-3">👥 {tr('Current squad', 'Plantilla actual')} ({safePlayers.length})</p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                       {safePlayers.map((p, i) => (
                         <div key={`${p.name}-${i}`} className="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-lg text-sm">
                           <span className="font-medium text-gray-800 truncate">{p.name}</span>
                           <span className="text-xs text-gray-500 ml-2 whitespace-nowrap">
-                            {p.position}{p.age ? ` · ${p.age}` : ''}
+                            {pos(p.position)}{p.age ? ` · ${p.age}` : ''}
                           </span>
                         </div>
                       ))}
@@ -561,11 +579,11 @@ export default function EnhancedSearchResults({
               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
                 <div>
                   <h3 className="text-2xl font-bold text-gray-800 flex items-center">
-                    <span className="mr-3">📺</span> Video Highlights
+                    <span className="mr-3">📺</span> {tr('Video Highlights', 'Vídeos destacados')}
                   </h3>
                   {safeYoutubeQuery && (
                     <p className="text-gray-600 mt-1">
-                      Search: <span className="font-medium">"{safeYoutubeQuery}"</span>
+                      {tr('Search:', 'Búsqueda:')} <span className="font-medium">"{safeYoutubeQuery}"</span>
                     </p>
                   )}
                 </div>
@@ -579,7 +597,7 @@ export default function EnhancedSearchResults({
                 <div className="flex justify-center items-center h-48">
                   <div className="text-center">
                     <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
-                    <p className="mt-4 text-gray-600">Searching for highlights...</p>
+                    <p className="mt-4 text-gray-600">{tr('Searching for highlights...', 'Buscando vídeos...')}</p>
                   </div>
                 </div>
               ) : (
@@ -609,7 +627,7 @@ export default function EnhancedSearchResults({
                           </h4>
                           <div className="flex justify-between items-center text-xs text-gray-500">
                             <span className="truncate mr-2">{video.channelTitle}</span>
-                            <span className="flex-shrink-0">▶️ Play</span>
+                            <span className="flex-shrink-0">{tr('▶️ Play', '▶️ Ver')}</span>
                           </div>
                         </div>
                       </a>
@@ -646,43 +664,43 @@ export default function EnhancedSearchResults({
                     
                     <div className="flex flex-wrap items-center gap-2 mb-4">
                       <span className="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-sm font-medium">
-                        {enrichedPlayer.position || 'Player'}
+                        {pos(enrichedPlayer.position) || tr('Player', 'Jugador')}
                       </span>
                       
                       <span className="px-3 py-1 bg-gray-100 text-gray-700 rounded-full text-sm font-medium">
-                        {enrichedPlayer.currentTeam || 'Unknown'}
+                        {enrichedPlayer.currentTeam || tr('Unknown', 'Desconocido')}
                       </span>
                       
                       <span className="px-3 py-1 bg-green-100 text-green-700 rounded-full text-sm font-medium">
-                        {enrichedPlayer.nationality || 'Unknown'}
+                        {enrichedPlayer.nationality || tr('Unknown', 'Desconocida')}
                       </span>
                       
                       {enrichedPlayer.age && (
                         <span className="px-3 py-1 bg-purple-100 text-purple-700 rounded-full text-sm font-medium">
-                          Age: {enrichedPlayer.age}
+                          {tr('Age', 'Edad')}: {enrichedPlayer.age}
                         </span>
                       )}
                       
                       {/* Preferred Position & Foot */}
                       {enrichedPlayer.preferredPosition && (
                         <span className="px-3 py-1 bg-orange-100 text-orange-700 rounded-full text-sm font-medium">
-                          ⚽ {enrichedPlayer.preferredPosition}
+                          ⚽ {pos(enrichedPlayer.preferredPosition)}
                         </span>
                       )}
                       
                       {enrichedPlayer.preferredFoot && (
                         <span className="px-3 py-1 bg-indigo-100 text-indigo-700 rounded-full text-sm font-medium">
-                          {enrichedPlayer.preferredFoot === 'Left' ? '👈' : enrichedPlayer.preferredFoot === 'Right' ? '👉' : '👐'} {enrichedPlayer.preferredFoot} Foot
+                          {enrichedPlayer.preferredFoot === 'Left' ? '👈' : enrichedPlayer.preferredFoot === 'Right' ? '👉' : '👐'} {language === 'es' ? `Pie ${enrichedPlayer.preferredFoot === 'Left' ? 'izquierdo' : enrichedPlayer.preferredFoot === 'Right' ? 'derecho' : 'ambos'}` : `${enrichedPlayer.preferredFoot} Foot`}
                         </span>
                       )}
                     </div>
 
                     {/* Player Stats Grid */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-                      <StatBox label="Career Goals" value={enrichedPlayer.careerGoals} />
-                      <StatBox label="Career Assists" value={enrichedPlayer.careerAssists} />
-                      <StatBox label="Int'l Caps" value={enrichedPlayer.internationalAppearances} />
-                      <StatBox label="Int'l Goals" value={enrichedPlayer.internationalGoals} />
+                      <StatBox label={tr("Career Goals", "Goles en clubes")} value={enrichedPlayer.careerGoals} />
+                      <StatBox label={tr("Career Assists", "Asistencias")} value={enrichedPlayer.careerAssists} />
+                      <StatBox label={tr("Int'l Caps", "Partidos internacionales")} value={enrichedPlayer.internationalAppearances} />
+                      <StatBox label={tr("Int'l Goals", "Goles internacionales")} value={enrichedPlayer.internationalGoals} />
                     </div>
 
                     {/* Career Overview (Expandable) */}
@@ -693,7 +711,7 @@ export default function EnhancedSearchResults({
                       >
                         <div className="flex items-center justify-between text-gray-700 hover:text-blue-600 transition">
                           <h3 className="text-lg font-semibold flex items-center gap-2">
-                            <span>📋</span> Career Overview
+                            <span>📋</span> {tr('Career Overview', 'Resumen de carrera')}
                           </h3>
                           <span>{isExpanded ? '▲' : '▼'}</span>
                         </div>
@@ -703,14 +721,14 @@ export default function EnhancedSearchResults({
                         <div className="mt-3 space-y-4">
                           {/* Career Summary */}
                           <div className="bg-gray-50 rounded-lg p-5 border border-gray-200">
-                            <p className="text-gray-700 leading-relaxed">{enrichedPlayer.careerSummary || 'No career summary available.'}</p>
+                            <p className="text-gray-700 leading-relaxed">{enrichedPlayer.careerSummary || tr('No career summary available.', 'No hay resumen de carrera disponible.')}</p>
                           </div>
                           
                           {/* Career Timeline */}
                           {enrichedPlayer.careerTimeline && enrichedPlayer.careerTimeline.length > 0 && (
                             <div className="bg-blue-50 rounded-lg p-5 border border-blue-200">
                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                                <span>📅</span> Career Timeline
+                                <span>📅</span> {tr('Career Timeline', 'Trayectoria')}
                               </h4>
                               <div className="space-y-3">
                                 {enrichedPlayer.careerTimeline.map((period, i) => (
@@ -737,23 +755,23 @@ export default function EnhancedSearchResults({
                           {enrichedPlayer.latestTransfer && (
                             <div className="bg-purple-50 rounded-lg p-5 border border-purple-200">
                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                                <span>🔄</span> Latest Transfer
+                                <span>🔄</span> {tr('Latest Transfer', 'Último traspaso')}
                               </h4>
                               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                                 <div>
-                                  <span className="text-xs text-gray-500 block">From</span>
+                                  <span className="text-xs text-gray-500 block">{tr('From', 'De')}</span>
                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.fromTeam}</span>
                                 </div>
                                 <div>
-                                  <span className="text-xs text-gray-500 block">To</span>
+                                  <span className="text-xs text-gray-500 block">{tr('To', 'A')}</span>
                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.toTeam}</span>
                                 </div>
                                 <div>
-                                  <span className="text-xs text-gray-500 block">Date</span>
+                                  <span className="text-xs text-gray-500 block">{tr('Date', 'Fecha')}</span>
                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.date}</span>
                                 </div>
                                 <div>
-                                  <span className="text-xs text-gray-500 block">Fee</span>
+                                  <span className="text-xs text-gray-500 block">{tr('Fee', 'Importe')}</span>
                                   <span className="font-bold text-green-600">{enrichedPlayer.latestTransfer.fee}</span>
                                 </div>
                               </div>
@@ -764,7 +782,7 @@ export default function EnhancedSearchResults({
                           {enrichedPlayer.majorAchievements && enrichedPlayer.majorAchievements.length > 0 && (
                             <div className="bg-yellow-50 rounded-lg p-5 border border-yellow-200">
                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                                <span>🏆</span> Major Achievements
+                                <span>🏆</span> {tr('Major Achievements', 'Títulos principales')}
                               </h4>
                               <div className="space-y-2">
                                 {enrichedPlayer.majorAchievements.map((achievement, i) => (
@@ -792,7 +810,7 @@ export default function EnhancedSearchResults({
         <div className="text-center py-16 bg-gradient-to-br from-gray-50 to-blue-50 rounded-2xl border border-gray-200">
           <h3 className="text-2xl font-medium text-gray-700 mb-3">No player found for "{searchTerm}"</h3>
           <p className="text-gray-500 max-w-md mx-auto">
-            Try searching for a different player name.
+            {tr('Try searching for a different player name.', 'Prueba con otro nombre de jugador.')}
           </p>
         </div>
       )}
@@ -804,11 +822,11 @@ export default function EnhancedSearchResults({
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
               <div>
                 <h3 className="text-2xl font-bold text-gray-800 flex items-center">
-                  <span className="mr-3">📺</span> Video Highlights
+                  <span className="mr-3">📺</span> {tr('Video Highlights', 'Vídeos destacados')}
                 </h3>
                 {safeYoutubeQuery && (
                   <p className="text-gray-600 mt-1">
-                    Search: <span className="font-medium">"{safeYoutubeQuery}"</span>
+                    {tr('Search:', 'Búsqueda:')} <span className="font-medium">"{safeYoutubeQuery}"</span>
                   </p>
                 )}
               </div>
@@ -822,7 +840,7 @@ export default function EnhancedSearchResults({
               <div className="flex justify-center items-center h-48">
                 <div className="text-center">
                   <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
-                  <p className="mt-4 text-gray-600">Searching for highlights...</p>
+                  <p className="mt-4 text-gray-600">{tr('Searching for highlights...', 'Buscando vídeos...')}</p>
                 </div>
               </div>
             ) : (
@@ -852,7 +870,7 @@ export default function EnhancedSearchResults({
                         </h4>
                         <div className="flex justify-between items-center text-xs text-gray-500">
                           <span className="truncate mr-2">{video.channelTitle}</span>
-                          <span className="flex-shrink-0">▶️ Play</span>
+                          <span className="flex-shrink-0">{tr('▶️ Play', '▶️ Ver')}</span>
                         </div>
                       </div>
                     </a>

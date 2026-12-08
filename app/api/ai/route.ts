@@ -25,7 +25,7 @@ export const maxDuration = 45;
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
-const PROMPT_VERSION = 'v6'; // bump to invalidate cached answers after prompt changes
+const PROMPT_VERSION = 'v7'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -136,7 +136,13 @@ const IDENTIFY_SCHEMA = {
 const BASE_RULES = (lang: string) =>
   `You are a precise football (soccer) database. Today is ${today()}. ` +
   `Use your most recent knowledge; if something may have changed after your training data, omit the field or use "Unknown" rather than guess. ` +
-  `Never invent statistics: omit a number when unsure. Write free-text fields in ${langName(lang)}; keep proper names in their usual form.`;
+  `Never invent statistics: omit a number when unsure. ` +
+  (lang === 'es'
+    ? `LANGUAGE: write EVERY text value in Spanish (Spain): summaries, position ("Centrocampista", "Delantero", "Defensa", "Portero", "Extremo"), ` +
+      `nationality ("Española", "Argentina", "Francesa"), and trophy/competition names in their usual Spanish form ` +
+      `("Copa Mundial de la FIFA (2010, 2026)", "Eurocopa (2024)", "Liga de Campeones de la UEFA (15)", "Copa América (2021, 2024)", "Copa del Rey (20)"). ` +
+      `Keep names of people and clubs unchanged.`
+    : `Write all text values in English; keep proper names in their usual form.`);
 
 // ---------------------------------------------------------------------------
 

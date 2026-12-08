@@ -29,6 +29,17 @@ export default function HomePage() {
   const router = useRouter();
   const { t, language } = useTranslation();
   
+  const tr = (en: string, es: string) => (language === 'es' ? es : en);
+  // The language state is still 'en' during the first render, so searches started from a URL
+  // (?search=...) went out in English. Read the saved choice at the moment of the search instead.
+  const currentLanguage = (): string => {
+    try {
+      const saved = typeof window !== 'undefined' ? localStorage.getItem('futbolai-language') : null;
+      if (saved === 'es' || saved === 'en') return saved;
+    } catch {}
+    return language;
+  };
+
   const hasAutoSearchedRef = useRef(false);
   const lastSearchTimeRef = useRef<number>(0);
 
@@ -55,9 +66,9 @@ export default function HomePage() {
   };
 
   // Cache management
-  const CACHE_PREFIX = 'fai_v6_'; // bump when search logic changes; old cached entries are ignored
+  const CACHE_PREFIX = 'fai_v7_'; // bump when search logic changes; old cached entries are ignored
   const cacheKeyFor = (query: string, team: boolean) =>
-    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
+    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
 
   const getCachedResult = (query: string, team: boolean): SearchResult | null => {
     try {
@@ -71,7 +82,7 @@ export default function HomePage() {
       const now = Date.now();
       
       // Cache valid for 30 minutes
-      if (now - cacheItem.timestamp < 30 * 60 * 1000 && cacheItem.language === language) {
+      if (now - cacheItem.timestamp < 30 * 60 * 1000 && cacheItem.language === currentLanguage()) {
         return cacheItem.data;
       }
       
@@ -90,7 +101,7 @@ export default function HomePage() {
       const cacheItem = {
         data,
         timestamp: Date.now(),
-        language
+        language: currentLanguage()
       };
       localStorage.setItem(cacheKey, JSON.stringify(cacheItem));
     } catch (err) {
@@ -114,7 +125,7 @@ export default function HomePage() {
       clearSearchCache();
       
       setSearchResults(null);
-      setSearchError('Cache cleared successfully.');
+      setSearchError(tr('Cache cleared successfully.', 'Caché borrada correctamente.'));
       
       setTimeout(() => {
         setSearchError(null);
@@ -169,7 +180,7 @@ export default function HomePage() {
       }
       
       if (!result) {
-        result = await searchWithGROQ(query, language, forceFresh, isTeamSearch);
+        result = await searchWithGROQ(query, currentLanguage(), forceFresh, isTeamSearch);
         if (result && !result.error) {
           setCachedResult(query, result, isTeamSearch);
         }
@@ -187,7 +198,7 @@ export default function HomePage() {
       }
     } catch (error: any) {
       console.error('Search error:', error);
-      setSearchError('Search failed. Please try again.');
+      setSearchError(tr('Search failed. Please try again.', 'La búsqueda falló. Inténtalo de nuevo.'));
     } finally {
       setLoading(false);
     }
@@ -243,8 +254,8 @@ export default function HomePage() {
 
   const getSearchPlaceholder = () => {
     return activeTab === 'team' 
-      ? 'Search for a team (e.g., "Brazil", "Real Madrid")'
-      : 'Search for a player (e.g., "Lionel Messi")';
+      ? tr('Search for a team (e.g., "Brazil", "Real Madrid")', 'Busca un equipo (ej.: "Brasil", "Real Madrid")')
+      : tr('Search for a player (e.g., "Lionel Messi")', 'Busca un jugador (ej.: "Lionel Messi")');
   };
 
   return (
@@ -259,16 +270,16 @@ export default function HomePage() {
                 </div>
                 <div>
                   <h3 className="font-bold text-gray-800">
-                    Viewing group {comingFromGroup}
+                    {tr('Viewing group', 'Viendo el grupo')} {comingFromGroup}
                   </h3>
-                  <p className="text-gray-600 text-sm">World Cup 2026 group stage</p>
+                  <p className="text-gray-600 text-sm">{tr('World Cup 2026 group stage', 'Fase de grupos del Mundial 2026')}</p>
                 </div>
               </div>
               <button
                 onClick={handleBackToGroup}
                 className="flex items-center justify-center px-4 py-2 bg-gradient-to-r from-blue-600 to-green-500 text-white rounded-lg hover:opacity-90 transition font-medium"
               >
-                ← Back to Group
+                {tr('← Back to Group', '← Volver al grupo')}
               </button>
             </div>
           </div>
@@ -279,20 +290,20 @@ export default function HomePage() {
             FutbolAI ⚽
           </h1>
           <p className="text-lg text-gray-600 mb-6 max-w-3xl mx-auto">
-            AI-powered football analytics with verified data sources
+            {tr('AI-powered football analytics with verified data sources', 'Análisis de fútbol con IA y fuentes de datos verificadas')}
           </p>
           <div className="flex flex-wrap justify-center gap-2 mb-6">
             <span className="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-sm font-medium">
-              🤖 AI Analysis
+              {tr('🤖 AI Analysis', '🤖 Análisis IA')}
             </span>
             <span className="px-3 py-1 bg-green-100 text-green-700 rounded-full text-sm font-medium">
-              📊 Verified Data
+              {tr('📊 Verified Data', '📊 Datos verificados')}
             </span>
             <span className="px-3 py-1 bg-purple-100 text-purple-700 rounded-full text-sm font-medium">
-              🎲 Fantasy & Odds
+              {tr('🎲 Fantasy & Odds', '🎲 Fantasía y cuotas')}
             </span>
             <span className="px-3 py-1 bg-red-100 text-red-700 rounded-full text-sm font-medium">
-              📺 Highlights
+              {tr('📺 Highlights', '📺 Destacados')}
             </span>
           </div>
         </div>
@@ -306,7 +317,7 @@ export default function HomePage() {
                   activeTab === 'player' ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-100'
                 }`}
               >
-                👤 Player Search
+                {tr('👤 Player Search', '👤 Buscar jugadores')}
               </button>
               <button
                 onClick={() => setActiveTab('team')}
@@ -314,7 +325,7 @@ export default function HomePage() {
                   activeTab === 'team' ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-100'
                 }`}
               >
-                🏟️ Team Search
+                {tr('🏟️ Team Search', '🏟️ Buscar equipos')}
               </button>
             </div>
           </div>
@@ -335,7 +346,7 @@ export default function HomePage() {
                 disabled={loading || !searchQuery.trim()}
                 className="px-6 py-3 bg-blue-600 text-white font-semibold rounded-xl hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {loading ? 'Searching...' : 'Search'}
+                {loading ? tr('Searching...', 'Buscando...') : tr('Search', 'Buscar')}
               </button>
             </div>
           </form>
@@ -347,19 +358,19 @@ export default function HomePage() {
                 disabled={loading}
                 className="px-3 py-1.5 text-sm bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 transition"
               >
-                🔄 Refresh Data
+                {tr('🔄 Refresh Data', '🔄 Actualizar datos')}
               </button>
               <button
                 onClick={clearAllCache}
                 className="px-3 py-1.5 text-sm bg-red-100 text-red-700 rounded-lg hover:bg-red-200 transition"
               >
-                🗑️ Clear Cache
+                {tr('🗑️ Clear Cache', '🗑️ Borrar caché')}
               </button>
             </div>
           )}
 
           <div className="mt-6">
-            <p className="text-gray-500 text-sm text-center mb-3">Try these examples:</p>
+            <p className="text-gray-500 text-sm text-center mb-3">{tr('Try these examples:', 'Prueba estos ejemplos:')}</p>
             <div className="flex flex-wrap justify-center gap-2">
               {exampleSearches[activeTab].map(({ term, emoji }) => (
                 <button
@@ -381,13 +392,13 @@ export default function HomePage() {
                 <span className="text-red-500">⚠️</span>
               </div>
               <div className="ml-3">
-                <h3 className="font-medium text-red-800">Search Error</h3>
+                <h3 className="font-medium text-red-800">{tr('Search Error', 'Error de búsqueda')}</h3>
                 <p className="text-red-700 mt-1">{searchError}</p>
                 <button
                   onClick={() => setSearchError(null)}
                   className="mt-3 text-sm text-red-800 hover:text-red-900"
                 >
-                  Dismiss
+                  {tr('Dismiss', 'Cerrar')}
                 </button>
               </div>
             </div>
@@ -398,7 +409,7 @@ export default function HomePage() {
           <div className="max-w-3xl mx-auto text-center py-12">
             <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
             <p className="mt-4 text-gray-600">
-              {activeTab === 'team' ? 'Analyzing team data...' : 'Analyzing player data...'}
+              {activeTab === 'team' ? tr('Analyzing team data...', 'Analizando datos del equipo...') : tr('Analyzing player data...', 'Analizando datos del jugador...')}
             </p>
           </div>
         )}
@@ -416,7 +427,7 @@ export default function HomePage() {
         {!searchResults && !loading && !searchError && (
           <div className="max-w-6xl mx-auto mt-12">
             <h2 className="text-2xl font-bold text-center text-gray-800 mb-8">
-              Football Intelligence Platform
+              {tr('Football Intelligence Platform', 'Plataforma de inteligencia futbolística')}
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               <a 
@@ -424,10 +435,10 @@ export default function HomePage() {
                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200"
               >
                 <div className="text-blue-600 text-4xl mb-4">⚽</div>
-                <h3 className="text-xl font-bold text-gray-800 mb-3">World Cup 2026</h3>
-                <p className="text-gray-600 mb-4">Groups, schedule, and team analysis</p>
+                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('World Cup 2026', 'Mundial 2026')}</h3>
+                <p className="text-gray-600 mb-4">{tr('Groups, schedule, and team analysis', 'Grupos, calendario y análisis de equipos')}</p>
                 <div className="inline-block px-4 py-2 bg-blue-600 text-white rounded-lg font-medium">
-                  View Schedule
+                  {tr('View Schedule', 'Ver calendario')}
                 </div>
               </a>
               
@@ -436,10 +447,10 @@ export default function HomePage() {
                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200 cursor-pointer"
               >
                 <div className="text-purple-600 text-4xl mb-4">🎲</div>
-                <h3 className="text-xl font-bold text-gray-800 mb-3">AI Fantasy & Odds</h3>
-                <p className="text-gray-600 mb-4">Match predictions and betting analysis</p>
+                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('AI Fantasy & Odds', 'Fantasía y cuotas IA')}</h3>
+                <p className="text-gray-600 mb-4">{tr('Match predictions and betting analysis', 'Predicciones de partidos (demo)')}</p>
                 <div className="inline-block px-4 py-2 bg-purple-600 text-white rounded-lg font-medium">
-                  View Predictions
+                  {tr('View Predictions', 'Ver predicciones')}
                 </div>
               </button>
               
@@ -448,10 +459,10 @@ export default function HomePage() {
                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200"
               >
                 <div className="text-green-600 text-4xl mb-4">📊</div>
-                <h3 className="text-xl font-bold text-gray-800 mb-3">Match Highlights</h3>
-                <p className="text-gray-600 mb-4">Latest results and live scores</p>
+                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('Match Highlights', 'Resultados y partidos')}</h3>
+                <p className="text-gray-600 mb-4">{tr('Latest results and live scores', 'Últimos resultados y próximos partidos')}</p>
                 <div className="inline-block px-4 py-2 bg-green-600 text-white rounded-lg font-medium">
-                  View Matches
+                  {tr('View Matches', 'Ver partidos')}
                 </div>
               </a>
             </div>
@@ -462,15 +473,14 @@ export default function HomePage() {
                   <span className="text-2xl">✅</span>
                 </div>
                 <div className="ml-4">
-                  <h3 className="text-lg font-bold text-gray-800">Verified Data Sources</h3>
+                  <h3 className="text-lg font-bold text-gray-800">{tr('Verified Data Sources', 'Fuentes de datos verificadas')}</h3>
                   <p className="text-gray-600 mt-1">
-                    We prioritize verified sources (SportsDB, Wikipedia) before using AI. 
-                    AI fills in profiles and summaries where the data APIs have gaps.
+                    {tr('We use verified sources (Wikipedia, football-data.org) first; AI only organises that data into profiles and summaries.', 'Usamos primero fuentes verificadas (Wikipedia, football-data.org); la IA solo organiza esos datos en perfiles y resúmenes.')}
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2">
-                    <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">SportsDB</span>
+                    <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">football-data.org</span>
                     <span className="px-2 py-1 bg-green-100 text-green-700 rounded text-xs">Wikipedia</span>
-                    <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded text-xs">AI Enhancement</span>
+                    <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded text-xs">{tr('AI Enhancement', 'Mejora con IA')}</span>
                   </div>
                 </div>
               </div>
@@ -481,10 +491,10 @@ export default function HomePage() {
         <div className="mt-12 pt-8 border-t border-gray-200">
           <div className="text-center text-gray-500 text-sm">
             <p className="mb-2">
-              ⚽ <span className="font-medium">FutbolAI - Your football analytics companion</span>
+              ⚽ <span className="font-medium">{tr('FutbolAI - Your football analytics companion', 'FutbolAI - Tu compañero de análisis futbolístico')}</span>
             </p>
             <p className="text-gray-400">
-              Powered by verified data sources and AI analysis
+              {tr('Powered by verified data sources and AI analysis', 'Con fuentes de datos verificadas y análisis IA')}
             </p>
           </div>
         </div>

@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { Inter } from 'next/font/google';
 import './globals.css';
 import MobileNav from '@/components/MobileNav';
+import T from '@/components/T';
 import LanguageToggle from '@/components/LanguageToggle';
 import { LanguageProvider } from '@/context/LanguageContext';
 
@@ -159,7 +160,7 @@ export default function RootLayout({
                       <h1 className="text-xl font-bold bg-gradient-to-r from-blue-400 to-green-400 bg-clip-text text-transparent">
                         FutbolAI
                       </h1>
-                      <p className="text-xs text-gray-400">AI-Powered Football Intelligence</p>
+                      <p className="text-xs text-gray-400"><T en="AI-Powered Football Intelligence" es="Inteligencia futbolística con IA" /></p>
                     </div>
                   </a>
                 </div>
@@ -167,19 +168,19 @@ export default function RootLayout({
                 {/* Desktop Navigation */}
                 <div className="hidden md:flex items-center space-x-4">
                   <a href="/" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
-                    Home
+                    <T en="Home" es="Inicio" />
                   </a>
                   <a href="/world-cup" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
-                    World Cup 2026
+                    <T en="World Cup 2026" es="Copa del Mundo 2026" />
                   </a>
                   <a href="/fantasy-odds" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
-                    Fantasy & Odds
+                    <T en="Fantasy & Odds" es="Fantasía y Cuotas" />
                   </a>
                   <a href="/teams" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
-                    Teams
+                    <T en="Teams" es="Equipos" />
                   </a>
                   <a href="/highlights" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
-                    Highlights
+                    <T en="Highlights" es="Destacados" />
                   </a>
                   
                   {/* Language Toggle - client-side only, no URL change */}

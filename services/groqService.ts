@@ -126,7 +126,7 @@ interface LookupResult {
 async function callAI<T>(params: Record<string, string>): Promise<T | null> {
   try {
     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '6' }).toString()}`);
+    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '7' }).toString()}`);
     if (!res.ok) {
       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
       return null;
@@ -202,7 +202,7 @@ function meta(extra: Partial<NonNullable<GROQSearchResponse['_metadata']>>): GRO
 // PLAYER SEARCH
 // ============================================================================
 
-async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[]): Promise<GROQSearchResponse> {
+async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[], language: string = 'en'): Promise<GROQSearchResponse> {
   if (lookup?.kind === 'player' && lookup.player) {
     const player = playerFromLookup(lookup);
     return {
@@ -236,7 +236,7 @@ async function searchPlayer(query: string, lookup: LookupResult | null, steps: s
     players: [],
     teams: [],
     youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
-    error: `Player "${query}" not found.`,
+    error: language === 'es' ? `No se encontró al jugador "${query}".` : `Player "${query}" not found.`,
     _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
   };
 }
@@ -570,13 +570,13 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
       players: [],
       teams: [],
       youtubeQuery: `${query} football`,
-      error: `No football player or team found for "${query}".`,
+      error: language === 'es' ? `No se encontró ningún jugador o equipo de fútbol para "${query}".` : `No football player or team found for "${query}".`,
       _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
     };
   }
 
   const isPlayer = lookup ? lookup.kind === 'player' : mode === 'player';
-  if (isPlayer) return searchPlayer(query, lookup, steps);
+  if (isPlayer) return searchPlayer(query, lookup, steps, language);
 
   const name = lookup?.name || query;
   const teamType: 'club' | 'national' = lookup?.kind === 'national' ? 'national' : 'club';
@@ -634,7 +634,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
       players: [],
       teams: [],
       youtubeQuery: `${query} football`,
-      error: 'Search is temporarily unavailable. Please try again.',
+      error: language === 'es' ? 'La búsqueda no está disponible en este momento. Inténtalo de nuevo.' : 'Search is temporarily unavailable. Please try again.',
       _metadata: meta({ source: 'Error', verificationSteps: steps, originalQuery: query }),
     };
   }
@@ -702,7 +702,7 @@ export const searchFootball = async (
       players: [],
       teams: [],
       youtubeQuery: `${query} football`,
-      error: 'Search failed. Please try again.',
+      error: language === 'es' ? 'La búsqueda falló. Inténtalo de nuevo.' : 'Search failed. Please try again.',
       _metadata: meta({ source: 'Error' }),
     };
   }
