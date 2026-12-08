@@ -19,11 +19,13 @@ import { llmJSON } from '@/lib/llm';
 import { wikiFacts, wikiSquad } from '@/lib/wiki';
 
 export const runtime = 'nodejs';
+// Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
+export const maxDuration = 45;
 
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
-const PROMPT_VERSION = 'v5'; // bump to invalidate cached answers after prompt changes
+const PROMPT_VERSION = 'v6'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -87,7 +89,7 @@ const LOOKUP_SCHEMA = {
         careerAssists: num,
         internationalAppearances: { type: 'integer', description: 'Senior national team caps; omit if unknown' },
         internationalGoals: { type: 'integer', description: 'Senior national team goals; omit if unknown' },
-        majorAchievements: { ...strList, description: 'Trophies actually won, with years; never runner-up places' },
+        majorAchievements: { ...strList, description: 'Senior trophies actually won, each as "Competition (years)", e.g. "Copa América (2021, 2024)"; never runner-up places' },
         careerSummary: { ...str, description: '2-3 sentences' },
         careerTimeline: {
           type: 'array',
@@ -111,9 +113,9 @@ const LOOKUP_SCHEMA = {
         foundedYear: num,
         summary: { ...str, description: '2-3 sentences' },
         worldCup: { ...strList, description: 'National teams only: one year per World Cup won, e.g. ["2010", "2026"]' },
-        continental: { ...strList, description: 'e.g. "UEFA European Championship (1964, 2008, 2012, 2024)", "UEFA Champions League (15)"' },
+        continental: { ...strList, description: 'Every continental title, e.g. "UEFA European Championship (1964, 2008, 2012, 2024)", "Copa América (16)", "UEFA Champions League (15)"' },
         domestic: { ...strList, description: 'e.g. "La Liga (36)", "Copa del Rey (20)"' },
-        international: { ...strList, description: 'Worldwide club titles e.g. "FIFA Club World Cup (5)", or other global titles' },
+        international: { ...strList, description: 'Clubs: worldwide titles e.g. "FIFA Club World Cup (5)". National teams: other global titles (Confederations Cup, Finalissima) but NOT the World Cup, which goes in worldCup' },
       },
       required: ['coach', 'summary'],
     },
@@ -182,7 +184,8 @@ export async function GET(req: NextRequest) {
             ? ` CURRENT FACTS FROM WIKIPEDIA are given below. They are up to date and OVERRIDE your own memory ` +
               `(your training data is old): current club, coach, titles and years must come from them. ` +
               `Infobox lines like "years5: 2024– / clubs5: Real Madrid" give the career; "World cup best: Champions (2010, 2026)" gives title years. ` +
-              `TITLES: take every trophy ONLY from the HONOURS SECTION when it is present; copy its years exactly; ` +
+              `TITLES: take every trophy ONLY from the HONOURS SECTION when it is present; include ALL of its titles ` +
+              `(continental ones too, e.g. Copa América, European Championship) and copy their years exactly, as "Competition (years)"; ` +
               `never list runner-up, third place or individual nominations as titles, and never add titles that are not in it. ` +
               `preferredFoot: "Unknown" unless the facts state it. If the facts do not mention something, omit it.`
             : ` No reference facts were found: only state things you are sure are still true, omit the rest.`) +
@@ -193,7 +196,7 @@ export async function GET(req: NextRequest) {
         toolName: 'football_entity',
         toolDescription: 'Return the football entity and its key data.',
         schema: LOOKUP_SCHEMA,
-        maxTokens: 1500,
+        maxTokens: 1200,
       });
       if (!res.data) return res;
       return {

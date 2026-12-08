@@ -63,8 +63,26 @@ function parseJSON(text: string | undefined | null): any {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 async function callGroq<T>(opts: LLMJSONOptions, model: string): Promise<{ data: T | null; status: number }> {
-  const res = await post(
+  let res = await groqRequest(opts, model);
+  // Free tier allows 8K tokens/minute: on 429 Groq says how long to wait (usually a few seconds).
+  // Wait once (up to 12 s) instead of failing the visitor's search.
+  if (res.status === 429) {
+    const retryAfter = parseFloat(res.headers.get('retry-after') || '');
+    const waitMs = Number.isFinite(retryAfter) ? Math.ceil(retryAfter * 1000) + 250 : 6000;
+    if (waitMs <= 12_000) {
+      console.warn(`[LLM] Groq ${model} 429, retrying in ${waitMs} ms`);
+      await sleep(waitMs);
+      res = await groqRequest(opts, model);
+    }
+  }
+  return parseGroq<T>(res, opts, model);
+}
+
+function groqRequest(opts: LLMJSONOptions, model: string) {
+  return post(
     GROQ_URL,
     { authorization: `Bearer ${process.env.GROQ_API_KEY}` },
     {
@@ -85,7 +103,9 @@ async function callGroq<T>(opts: LLMJSONOptions, model: string): Promise<{ data:
       tool_choice: { type: 'function', function: { name: opts.toolName } },
     }
   );
+}
 
+async function parseGroq<T>(res: Response, opts: LLMJSONOptions, model: string): Promise<{ data: T | null; status: number }> {
   if (!res.ok) {
     const body = await res.text();
     console.error(`[LLM] Groq ${model} HTTP ${res.status}: ${body.slice(0, 300)}`);
