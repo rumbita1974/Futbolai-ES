@@ -411,7 +411,10 @@ export default function EnhancedSearchResults({
     
     return {
       worldCup: isNational && achievements.worldCup ? achievements.worldCup : [],
-      international: achievements.international || [],
+      // the World Cup already has its own chips: don't repeat it here
+      international: (achievements.international || []).filter(
+        (a: string) => !(isNational && /^fifa world cup\b/i.test(String(a).trim()))
+      ),
       continental: achievements.continental || [],
       domestic: achievements.domestic || []
     };
@@ -524,7 +527,7 @@ export default function EnhancedSearchResults({
                             {team.name} is a {isNational ? 'national team' : 'football club'} from {team.country || 'their home country'}.
                             {team.foundedYear && ` Founded in ${team.foundedYear}.`}
                             {` Currently managed by ${managerName}.`}
-                            {team.stadium && ` Home matches are played at ${team.stadium}.`}
+                            {team.stadium && !/^various/i.test(team.stadium) && ` Home matches are played at ${team.stadium}.`}
                           </p>
                           {team.summary && (
                             <p className="text-gray-700 leading-relaxed mt-3">{team.summary}</p>
@@ -536,7 +539,7 @@ export default function EnhancedSearchResults({
                               <p className="text-sm font-medium text-gray-600 mb-2">🏆 Major Achievements:</p>
                               <div className="flex flex-wrap gap-2">
                                 {achievements.worldCup?.map((a, i) => (
-                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {a}</span>
+                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `FIFA World Cup ${a}` : a}</span>
                                 ))}
                                 {achievements.international?.map((a, i) => (
                                   <span key={i} className="px-2 py-1 bg-purple-100 text-purple-700 rounded text-xs">🌎 {a}</span>

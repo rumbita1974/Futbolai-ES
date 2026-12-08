@@ -126,7 +126,7 @@ interface LookupResult {
 async function callAI<T>(params: Record<string, string>): Promise<T | null> {
   try {
     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '5' }).toString()}`);
+    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '6' }).toString()}`);
     if (!res.ok) {
       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
       return null;
