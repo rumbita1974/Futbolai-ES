@@ -140,7 +140,7 @@ async function wikiHonours(title: string): Promise<string> {
     .map((line) => {
       const items = line.split(/,\s*/);
       if (items.length <= 8) return line;
-      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [${items.length} in total]`;
+      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [total: ${items.length}]`;
     })
     .join('\n');
   return compact.slice(0, 2600);
@@ -295,4 +295,26 @@ export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): an
       international: titles.filter((t) => t !== wc),
     },
   };
+}
+
+const TITLE_ES: Array<[RegExp, string]> = [
+  [/^FIFA World Cup$/i, 'Copa Mundial de la FIFA'],
+  [/^FIFA Confederations Cup$/i, 'Copa Confederaciones de la FIFA'],
+  [/^(UEFA European Championship|European Championship)$/i, 'Eurocopa'],
+  [/Copa Am[eé]rica$/i, 'Copa América'],
+  [/^UEFA Nations League$/i, 'Liga de Naciones de la UEFA'],
+  [/Finalissima$/i, 'Finalissima'],
+  [/^Olympic Games$/i, 'Juegos Olímpicos'],
+  [/^Africa Cup of Nations$/i, 'Copa Africana de Naciones'],
+  [/^(CONCACAF Gold Cup|Gold Cup)$/i, 'Copa Oro de la CONCACAF'],
+  [/^AFC Asian Cup$/i, 'Copa Asiática'],
+];
+
+/** Title names in Spanish where we know the usual Spanish form; years untouched. */
+export function titleToSpanish(t: string): string {
+  const m = /^(.*?)\s*(\(.*\))$/.exec(t);
+  const name = (m ? m[1] : t).trim();
+  const rest = m ? ' ' + m[2] : '';
+  const hit = TITLE_ES.find(([re]) => re.test(name));
+  return (hit ? hit[1] : name) + rest;
 }

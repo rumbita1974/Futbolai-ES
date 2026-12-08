@@ -1,0 +1,130 @@
+From 7439c0bea3547832d8a67f394e9abdbe9571a42b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 20:12:23 +0100
+Subject: [PATCH] Use Wikipedia's title list when the AI drops team titles
+
+Live test after update 6: Argentina correct in English, but in Spanish the AI
+left out the 16 Copa Americas. If Wikipedia's Honours list has more titles than
+the AI returned, the Wikipedia list is used (common competition names translated
+to Spanish). Long season lists now end with a language-neutral '[total: N]'.
+Cache version v9.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts     | 17 +++++++++++++++--
+ app/page.tsx            |  2 +-
+ lib/wiki.ts             | 24 +++++++++++++++++++++++-
+ services/groqService.ts |  2 +-
+ 4 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index 9f95909..ecf871e 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -16,7 +16,7 @@
+ 
+ import { NextRequest, NextResponse } from 'next/server';
+ import { llmJSON } from '@/lib/llm';
+-import { wikiFacts, wikiSquad, lookupFromWiki } from '@/lib/wiki';
++import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish } from '@/lib/wiki';
+ 
+ export const runtime = 'nodejs';
+ // Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
+@@ -25,7 +25,7 @@ export const maxDuration = 45;
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
+-const PROMPT_VERSION = 'v8'; // bump to invalidate cached answers after prompt changes
++const PROMPT_VERSION = 'v9'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -211,6 +211,19 @@ export async function GET(req: NextRequest) {
+         }
+         return res;
+       }
++      // Safety check for national teams/clubs: the AI sometimes drops titles (e.g. Argentina's
++      // Copa Américas in Spanish). If Wikipedia's Honours list has more, use that list instead.
++      const team = res.data.team;
++      if (team && facts?.honours) {
++        const wikiTitles = honoursToTitles(facts.honours).filter((t) => !/^FIFA World Cup\b/i.test(t));
++        const aiCount = [team.continental, team.domestic, team.international]
++          .reduce((n: number, l: any) => n + (Array.isArray(l) ? l.length : 0), 0);
++        if (wikiTitles.length > aiCount) {
++          team.continental = [];
++          team.domestic = [];
++          team.international = lang === 'es' ? wikiTitles.map(titleToSpanish) : wikiTitles;
++        }
++      }
+       return {
+         data: { ...res.data, kind: res.data.kind || id.data.kind, _grounded: !!facts, _wikiTitle: facts?.title },
+       };
+diff --git a/app/page.tsx b/app/page.tsx
+index fc25218..5cf716e 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -66,7 +66,7 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v8_'; // bump when search logic changes; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v9_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
+ 
+diff --git a/lib/wiki.ts b/lib/wiki.ts
+index 67ca8f5..dee87ac 100644
+--- a/lib/wiki.ts
++++ b/lib/wiki.ts
+@@ -140,7 +140,7 @@ async function wikiHonours(title: string): Promise<string> {
+     .map((line) => {
+       const items = line.split(/,\s*/);
+       if (items.length <= 8) return line;
+-      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [${items.length} in total]`;
++      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [total: ${items.length}]`;
+     })
+     .join('\n');
+   return compact.slice(0, 2600);
+@@ -296,3 +296,25 @@ export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): an
+     },
+   };
+ }
++
++const TITLE_ES: Array<[RegExp, string]> = [
++  [/^FIFA World Cup$/i, 'Copa Mundial de la FIFA'],
++  [/^FIFA Confederations Cup$/i, 'Copa Confederaciones de la FIFA'],
++  [/^(UEFA European Championship|European Championship)$/i, 'Eurocopa'],
++  [/Copa Am[eé]rica$/i, 'Copa América'],
++  [/^UEFA Nations League$/i, 'Liga de Naciones de la UEFA'],
++  [/Finalissima$/i, 'Finalissima'],
++  [/^Olympic Games$/i, 'Juegos Olímpicos'],
++  [/^Africa Cup of Nations$/i, 'Copa Africana de Naciones'],
++  [/^(CONCACAF Gold Cup|Gold Cup)$/i, 'Copa Oro de la CONCACAF'],
++  [/^AFC Asian Cup$/i, 'Copa Asiática'],
++];
++
++/** Title names in Spanish where we know the usual Spanish form; years untouched. */
++export function titleToSpanish(t: string): string {
++  const m = /^(.*?)\s*(\(.*\))$/.exec(t);
++  const name = (m ? m[1] : t).trim();
++  const rest = m ? ' ' + m[2] : '';
++  const hit = TITLE_ES.find(([re]) => re.test(name));
++  return (hit ? hit[1] : name) + rest;
++}
+diff --git a/services/groqService.ts b/services/groqService.ts
+index e9960c8..2c88f78 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -126,7 +126,7 @@ interface LookupResult {
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '8' }).toString()}`);
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '9' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+-- 
+2.43.0
+

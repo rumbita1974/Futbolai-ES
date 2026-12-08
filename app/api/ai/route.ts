@@ -16,7 +16,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { llmJSON } from '@/lib/llm';
-import { wikiFacts, wikiSquad, lookupFromWiki } from '@/lib/wiki';
+import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish } from '@/lib/wiki';
 
 export const runtime = 'nodejs';
 // Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
@@ -25,7 +25,7 @@ export const maxDuration = 45;
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
-const PROMPT_VERSION = 'v8'; // bump to invalidate cached answers after prompt changes
+const PROMPT_VERSION = 'v9'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -210,6 +210,19 @@ export async function GET(req: NextRequest) {
           return { data: { ...lookupFromWiki(facts, id.data.kind, id.data.country), _grounded: true, _wikiTitle: facts.title, _fallback: true } };
         }
         return res;
+      }
+      // Safety check for national teams/clubs: the AI sometimes drops titles (e.g. Argentina's
+      // Copa Américas in Spanish). If Wikipedia's Honours list has more, use that list instead.
+      const team = res.data.team;
+      if (team && facts?.honours) {
+        const wikiTitles = honoursToTitles(facts.honours).filter((t) => !/^FIFA World Cup\b/i.test(t));
+        const aiCount = [team.continental, team.domestic, team.international]
+          .reduce((n: number, l: any) => n + (Array.isArray(l) ? l.length : 0), 0);
+        if (wikiTitles.length > aiCount) {
+          team.continental = [];
+          team.domestic = [];
+          team.international = lang === 'es' ? wikiTitles.map(titleToSpanish) : wikiTitles;
+        }
       }
       return {
         data: { ...res.data, kind: res.data.kind || id.data.kind, _grounded: !!facts, _wikiTitle: facts?.title },
