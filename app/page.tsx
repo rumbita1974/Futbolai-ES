@@ -66,7 +66,7 @@ export default function HomePage() {
   };
 
   // Cache management
-  const CACHE_PREFIX = 'fai_v7_'; // bump when search logic changes; old cached entries are ignored
+  const CACHE_PREFIX = 'fai_v8_'; // bump when search logic changes; old cached entries are ignored
   const cacheKeyFor = (query: string, team: boolean) =>
     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
 
@@ -378,7 +378,7 @@ export default function HomePage() {
                   onClick={() => handleExampleSearch(term)}
                   className="px-3 py-2 text-sm bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition"
                 >
-                  {emoji} {term}
+                  {emoji} {language === 'es' && term === 'Brazil' ? 'Brasil' : term}
                 </button>
               ))}
             </div>

@@ -529,7 +529,7 @@ export default function EnhancedSearchResults({
                               <p className="text-sm font-medium text-gray-600 mb-2">{tr('🏆 Major Achievements:', '🏆 Títulos principales:')}</p>
                               <div className="flex flex-wrap gap-2">
                                 {achievements.worldCup?.map((a, i) => (
-                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `FIFA World Cup ${a}` : a}</span>
+                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `${tr('FIFA World Cup', 'Copa Mundial de la FIFA')} ${a}` : a}</span>
                                 ))}
                                 {achievements.international?.map((a, i) => (
                                   <span key={i} className="px-2 py-1 bg-purple-100 text-purple-700 rounded text-xs">🌎 {a}</span>
@@ -772,7 +772,7 @@ export default function EnhancedSearchResults({
                                 </div>
                                 <div>
                                   <span className="text-xs text-gray-500 block">{tr('Fee', 'Importe')}</span>
-                                  <span className="font-bold text-green-600">{enrichedPlayer.latestTransfer.fee}</span>
+                                  <span className="font-bold text-green-600">{language === 'es' && /^(undisclosed|free( transfer)?)$/i.test(String(enrichedPlayer.latestTransfer.fee).trim()) ? (/^undisclosed$/i.test(String(enrichedPlayer.latestTransfer.fee).trim()) ? 'No revelado' : 'Libre') : enrichedPlayer.latestTransfer.fee}</span>
                                 </div>
                               </div>
                             </div>
