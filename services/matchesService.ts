@@ -164,6 +164,50 @@ const fetchFromFootballData = async (
   }
 };
 
+// One request for ALL competitions in a date window (football-data allows max 10 days per call).
+// Replaces ~24 per-competition requests that blew through the free plan's 10 requests/minute.
+const ymd = (d: Date) => d.toISOString().slice(0, 10);
+
+const fetchMatchesByDate = async (
+  from: Date,
+  to: Date,
+  matchStatus: 'FINISHED' | 'SCHEDULED'
+): Promise<MatchResult[]> => {
+  const statusParam = matchStatus === 'FINISHED' ? 'FINISHED' : 'SCHEDULED,TIMED';
+  const endpoint = `/matches?dateFrom=${ymd(from)}&dateTo=${ymd(to)}&status=${statusParam}`;
+  const cacheKey = `fd_range_${endpoint}`;
+  const cached = getCachedData<MatchResult[]>(cacheKey);
+  if (cached) return cached.data;
+
+  try {
+    const response = await fetch(`/api/football-proxy?endpoint=${encodeURIComponent(endpoint)}`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) {
+      console.warn(`[FootballData] ${endpoint} failed: ${response.status}`);
+      return [];
+    }
+    const data = await response.json();
+    const matches: MatchResult[] = (data.matches || []).map((match: any) => ({
+      id: match.id.toString(),
+      homeTeam: { name: match.homeTeam?.name || 'TBD', goals: match.score?.fullTime?.home ?? 0 },
+      awayTeam: { name: match.awayTeam?.name || 'TBD', goals: match.score?.fullTime?.away ?? 0 },
+      date: match.utcDate,
+      status: match.status === 'FINISHED' ? 'FINISHED' : 'SCHEDULED',
+      competition: match.competition?.name || 'Other',
+      venue: match.venue,
+      _source: 'football-data',
+      _verified: true,
+      _confidence: 'high',
+    }));
+    setCachedData(cacheKey, matches);
+    return matches;
+  } catch (error) {
+    console.error(`[FootballData] Error for ${endpoint}:`, error);
+    return [];
+  }
+};
+
 // HELPER FUNCTIONS
 const getLeagueName = (leagueId: string, fallback: string): string => {
   const names: Record<string, string> = {
@@ -322,22 +366,14 @@ export const getLatestResults = async (): Promise<MatchResult[]> => {
   
   console.log('[Matches] Fetching recent results (last 14 days)...');
   
-  const allMatches: MatchResult[] = [];
-  const competitions = getAllCompetitions();
-  
-  for (const compId of competitions) {
-    try {
-      const matches = await fetchFromFootballData(compId, 'FINISHED', 50);
-      if (matches.length > 0) {
-        allMatches.push(...matches);
-        console.log(`[Matches] Raw ${compId} matches: ${matches.length}`);
-      }
-      // Add delay to avoid rate limiting
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } catch (error) {
-      console.warn(`[Matches] Failed to fetch ${compId}:`, error);
-    }
-  }
+  // Two 7-day windows cover the last 14 days (API max is 10 days per call)
+  const now = new Date();
+  const d7 = new Date(now.getTime() - 7 * 86400000);
+  const d14 = new Date(now.getTime() - 14 * 86400000);
+  const allMatches: MatchResult[] = [
+    ...(await fetchMatchesByDate(d7, now, 'FINISHED')),
+    ...(await fetchMatchesByDate(d14, new Date(d7.getTime() - 86400000), 'FINISHED')),
+  ];
   
   // Filter for recent results (last 14 days)
   const recentMatches = filterMatchesForRecentResults(allMatches);
@@ -364,7 +400,9 @@ export const getLatestResultsByLeague = async (): Promise<LeagueGroupedMatches> 
   const grouped: LeagueGroupedMatches = {};
   
   allMatches.forEach(match => {
-    const leagueId = getLeagueIdFromCompetition(match.competition);
+    const knownId = getLeagueIdFromCompetition(match.competition);
+    // Unknown competitions (Eredivisie, Championship...) get their own group instead of one mixed 'other'
+    const leagueId = knownId === 'other' ? match.competition : knownId;
     
     if (!grouped[leagueId]) {
       grouped[leagueId] = {
@@ -417,21 +455,8 @@ export const getUpcomingMatches = async (): Promise<MatchResult[]> => {
   
   console.log('[Matches] Fetching upcoming matches (next 7 days)...');
   
-  const allMatches: MatchResult[] = [];
-  const competitions = getAllCompetitions();
-  
-  for (const compId of competitions) {
-    try {
-      const matches = await fetchFromFootballData(compId, 'SCHEDULED', 50);
-      if (matches.length > 0) {
-        allMatches.push(...matches);
-        console.log(`[Matches] Raw upcoming ${compId} matches: ${matches.length}`);
-      }
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } catch (error) {
-      console.warn(`[Matches] Failed to fetch upcoming ${compId}:`, error);
-    }
-  }
+  const now = new Date();
+  const allMatches: MatchResult[] = await fetchMatchesByDate(now, new Date(now.getTime() + 7 * 86400000), 'SCHEDULED');
   
   // Filter for upcoming matches (next 7 days)
   const upcomingMatches = filterMatchesForUpcomingMatches(allMatches);
@@ -458,7 +483,9 @@ export const getUpcomingMatchesGrouped = async (): Promise<LeagueGroupedMatches>
   const grouped: LeagueGroupedMatches = {};
   
   upcomingMatches.forEach(match => {
-    const leagueId = getLeagueIdFromCompetition(match.competition);
+    const knownId = getLeagueIdFromCompetition(match.competition);
+    // Unknown competitions (Eredivisie, Championship...) get their own group instead of one mixed 'other'
+    const leagueId = knownId === 'other' ? match.competition : knownId;
     
     if (!grouped[leagueId]) {
       grouped[leagueId] = {
@@ -508,54 +535,40 @@ export const getUpcomingMatchesByWeek = async (): Promise<MatchResult[]> => {
   return getUpcomingMatches();
 };
 
-// Fun fact of the day — generated by AI via /api/ai (cached for the whole day at the CDN)
+// Fun fact of the day — picked from a hand-checked list, rotating daily.
+// (AI-generated facts were removed: free models invented "facts".)
+const VERIFIED_FACTS: Array<{ text: string; category: string }> = [
+  { text: 'Spain won the 2026 FIFA World Cup, beating Argentina 1-0 after extra time in the final in New York New Jersey. It was their second world title after 2010.', category: 'competitions' },
+  { text: 'The 2026 World Cup was the first with 48 teams and 104 matches, hosted by the USA, Canada and Mexico.', category: 'competitions' },
+  { text: 'Brazil have won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).', category: 'records' },
+  { text: 'The first FIFA World Cup was held in 1930 in Uruguay, and the hosts won it.', category: 'history' },
+  { text: 'Pelé is the only player to have won three World Cups (1958, 1962 and 1970).', category: 'players' },
+  { text: 'Italy (1934, 1938, 1982, 2006) and Germany (1954, 1974, 1990, 2014) have each won the World Cup four times.', category: 'records' },
+  { text: 'Spain have won the European Championship four times (1964, 2008, 2012, 2024), more than any other nation.', category: 'records' },
+  { text: 'Just Fontaine scored 13 goals for France at the 1958 World Cup.', category: 'players' },
+  { text: "Lionel Messi won his eighth Ballon d'Or in 2023, a record.", category: 'players' },
+  { text: 'Real Madrid won the first five European Cups, from 1956 to 1960.', category: 'history' },
+  { text: 'The European Cup was relaunched as the UEFA Champions League in the 1992-93 season.', category: 'competitions' },
+  { text: 'Ajax won three European Cups in a row, from 1971 to 1973.', category: 'history' },
+  { text: "Arsenal's 2003-04 \"Invincibles\" went the entire 38-game Premier League season unbeaten.", category: 'records' },
+  { text: 'Leicester City won the 2015-16 Premier League after starting the season as 5000-1 outsiders.', category: 'history' },
+  { text: 'Sadio Mané scored the fastest hat-trick in Premier League history: 2 minutes 56 seconds, for Southampton in 2015.', category: 'records' },
+  { text: 'Shane Long scored the fastest Premier League goal, after 7.69 seconds, in 2019.', category: 'records' },
+  { text: 'Sheffield FC, founded in 1857, is recognised by FIFA as the oldest football club in the world.', category: 'history' },
+  { text: 'The penalty kick was introduced into the Laws of the Game in 1891.', category: 'history' },
+  { text: 'Yellow and red cards were first used at the 1970 World Cup in Mexico.', category: 'history' },
+  { text: "Cristiano Ronaldo is the all-time top scorer in men's international football.", category: 'players' },
+];
+
 export const getDailyFootballFact = async (): Promise<FootballFunFact> => {
-  const cacheKey = 'daily_football_fact';
-  const cached = getCachedData<FootballFunFact>(cacheKey);
-  if (cached) return cached.data;
-  
-  try {
-    const day = new Date().toISOString().slice(0, 10);
-    const res = await fetch(`/api/ai?task=fact&lang=en&day=${day}`);
-    if (!res.ok) throw new Error(`fact API ${res.status}`);
-    const json = await res.json();
-    if (!json?.data?.fact) throw new Error('empty fact');
-    
-    const fact: FootballFunFact = {
-      title: 'Football Fact of the Day',
-      description: String(json.data.fact).replace(/[*#_`]/g, '').trim(),
-      category: json.data.category || 'history',
-      _source: 'ai'
-    };
-    
-    setCachedData(cacheKey, fact);
-    return fact;
-    
-  } catch (error) {
-    console.error('Failed to fetch football fact:', error);
-    
-    // Fallback facts
-    const fallbackFacts = [
-      'The fastest hat-trick in Premier League history was scored by Sadio Mané in 2 minutes 56 seconds.',
-      'Brazil has won the FIFA World Cup a record 5 times (1958, 1962, 1970, 1994, 2002).',
-      'The first ever football World Cup was held in 1930 in Uruguay, and was won by the host nation.',
-      'Lionel Messi holds the record for most Ballon d\'Or awards with 8 wins.',
-      'Real Madrid has won the UEFA Champions League more times than any other club.',
-      'The fastest goal in Premier League history was scored by Shane Long in 7.69 seconds in 2019.'
-    ];
-    
-    const randomFallback = fallbackFacts[Math.floor(Math.random() * fallbackFacts.length)];
-    
-    const fact: FootballFunFact = {
-      title: 'Football Fact',
-      description: randomFallback,
-      category: 'records',
-      _source: 'fallback'
-    };
-    
-    setCachedData(cacheKey, fact);
-    return fact;
-  }
+  const dayNumber = Math.floor(Date.now() / 86400000);
+  const pick = VERIFIED_FACTS[dayNumber % VERIFIED_FACTS.length];
+  return {
+    title: 'Football Fact of the Day',
+    description: pick.text,
+    category: pick.category,
+    _source: 'verified',
+  };
 };
 
 // Other exports (kept for compatibility)

@@ -14,6 +14,8 @@ export interface LLMJSONOptions {
   toolDescription: string;
   schema: Record<string, unknown>;
   maxTokens: number;
+  /** Optional Groq model order for this call (each model has its own free quota) */
+  models?: string[];
 }
 
 export interface LLMJSONResult<T> {
@@ -126,7 +128,7 @@ export async function llmJSON<T>(opts: LLMJSONOptions): Promise<LLMJSONResult<T>
   }
 
   if (process.env.GROQ_API_KEY) {
-    for (const model of groqModels()) {
+    for (const model of opts.models?.length ? opts.models : groqModels()) {
       try {
         const { data, status } = await callGroq<T>(opts, model);
         if (data) return { data, provider: `groq:${model}` };

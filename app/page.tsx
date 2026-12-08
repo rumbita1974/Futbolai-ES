@@ -55,7 +55,7 @@ export default function HomePage() {
   };
 
   // Cache management
-  const CACHE_PREFIX = 'fai_v2_'; // v2 = new AI route; old cached entries are ignored
+  const CACHE_PREFIX = 'fai_v3_'; // bump when search logic changes; old cached entries are ignored
   const cacheKeyFor = (query: string, team: boolean) =>
     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
 
@@ -105,7 +105,7 @@ export default function HomePage() {
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key?.startsWith('search_cache_') || key?.startsWith(CACHE_PREFIX)) {
+        if (key?.startsWith('search_cache_') || key?.startsWith('fai_')) {
           keysToRemove.push(key);
         }
       }

@@ -7,19 +7,23 @@
 //  3. A small in-memory cache per serverless instance as a second layer.
 //  4. Hard caps: short queries only, small max_tokens, best-effort rate limiting.
 //
+// The free models only know the world up to ~2024, so every lookup is grounded in
+// the CURRENT Wikipedia article (free, no key): identify -> fetch Wikipedia -> extract.
+//
 // Tasks:
 //   /api/ai?task=lookup&q=messi&mode=player&lang=en
 //   /api/ai?task=squad&team=Real%20Madrid&type=club&lang=en
-//   /api/ai?task=fact&lang=en&day=2026-12-08
 
 import { NextRequest, NextResponse } from 'next/server';
 import { llmJSON } from '@/lib/llm';
+import { wikiFacts, wikiSquad } from '@/lib/wiki';
 
 export const runtime = 'nodejs';
 
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
+const PROMPT_VERSION = 'v3'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -79,18 +83,20 @@ const LOOKUP_SCHEMA = {
         currentTeam: str,
         birthDate: { ...str, description: 'YYYY-MM-DD' },
         nationality: str,
-        careerGoals: num,
+        careerGoals: { type: 'integer', description: 'Sum of senior club league goals in the infobox; omit if unknown' },
         careerAssists: num,
-        internationalAppearances: num,
-        internationalGoals: num,
-        majorAchievements: strList,
+        internationalAppearances: { type: 'integer', description: 'Senior national team caps; omit if unknown' },
+        internationalGoals: { type: 'integer', description: 'Senior national team goals; omit if unknown' },
+        majorAchievements: { ...strList, description: 'Trophies actually won, with years; never runner-up places' },
         careerSummary: { ...str, description: '2-3 sentences' },
         careerTimeline: {
           type: 'array',
+          description: 'Senior clubs in order (skip youth and reserve teams)',
           items: { type: 'object', properties: { team: str, years: str }, required: ['team', 'years'] },
         },
         latestTransfer: {
           type: 'object',
+          description: 'Move to the CURRENT club. fee only if the facts state it, else "Undisclosed"',
           properties: { fromTeam: str, toTeam: str, date: str, fee: str },
         },
       },
@@ -130,13 +136,14 @@ const SQUAD_SCHEMA = {
   required: ['players'],
 };
 
-const FACT_SCHEMA = {
+const IDENTIFY_SCHEMA = {
   type: 'object',
   properties: {
-    fact: { ...str, description: 'Under 200 characters, plain text' },
-    category: { type: 'string', enum: ['history', 'records', 'players', 'competitions', 'stadia', 'tactics'] },
+    kind: { type: 'string', enum: ['player', 'club', 'national', 'unknown'] },
+    wikipediaTitle: { ...str, description: 'Exact English Wikipedia article title, e.g. "FC Barcelona", "Spain national football team", "Vinícius Júnior"' },
+    country: str,
   },
-  required: ['fact', 'category'],
+  required: ['kind', 'wikipediaTitle'],
 };
 
 const BASE_RULES = (lang: string) =>
@@ -158,28 +165,64 @@ export async function GET(req: NextRequest) {
     const q = clean(p.get('q')).toLowerCase();
     const mode = p.get('mode') === 'team' ? 'team' : p.get('mode') === 'player' ? 'player' : 'auto';
     if (q.length < 2) return NextResponse.json({ error: 'Query too short' }, { status: 400 });
-    key = `lookup|${q}|${mode}|${lang}`;
-    run = () =>
-      llmJSON({
+    key = `${PROMPT_VERSION}|lookup|${q}|${mode}|${lang}`;
+    run = async () => {
+      // 1. Identify the entity (small call on the smaller model, which has its own quota)
+      const id = await llmJSON<{ kind: string; wikipediaTitle: string; country?: string }>({
+        system:
+          'You map football (soccer) search queries to English Wikipedia article titles. Fix typos and nicknames ' +
+          '("barca" = FC Barcelona, "vini" = Vinícius Júnior, "spain" = Spain national football team). ' +
+          'For ambiguous names choose the most famous. Non-football queries: kind "unknown".',
+        user: `Query: "${q}"` + (mode !== 'auto' ? ` (the user is searching for a ${mode})` : ''),
+        toolName: 'identify',
+        toolDescription: 'Identify the football entity.',
+        schema: IDENTIFY_SCHEMA,
+        maxTokens: 400,
+        models: ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'],
+      });
+      if (!id.data) return { data: null, error: id.error };
+      if (id.data.kind === 'unknown') {
+        return { data: { kind: 'unknown', name: q, confidence: 0 } };
+      }
+
+      // 2. Current facts from Wikipedia
+      const hint = id.data.kind === 'player' ? 'footballer' : 'football';
+      const facts = await wikiFacts(id.data.wikipediaTitle, `${id.data.wikipediaTitle} ${hint}`);
+
+      // 3. Extract structured data, grounded in those facts
+      const res = await llmJSON<any>({
         system:
           BASE_RULES(lang) +
-          ` Identify the football player, club or national team the user means, fixing typos and nicknames ` +
-          `(e.g. "barca" = FC Barcelona, "vini" = Vinícius Júnior). For ambiguous names choose the most famous. ` +
-          `Fill "player" only for players and "team" only for clubs/national teams. ` +
-          `If it is not football-related, return kind "unknown".`,
-        user: `Query: "${q}"` + (mode !== 'auto' ? ` (the user is searching for a ${mode})` : ''),
+          (facts
+            ? ` CURRENT FACTS FROM WIKIPEDIA are given below. They are up to date and OVERRIDE your own memory ` +
+              `(your training data is old): current club, coach, titles and years must come from them. ` +
+              `Infobox lines like "years5: 2024– / clubs5: Real Madrid" give the career; "World cup best: Champions (2010, 2026)" gives title years. ` +
+              `List only trophies actually won (never runner-up places as titles). If the facts do not mention something, omit it.`
+            : ` No reference facts were found: only state things you are sure are still true, omit the rest.`) +
+          ` Fill "player" only for players and "team" only for clubs/national teams.`,
+        user:
+          `Entity: ${id.data.wikipediaTitle} (${id.data.kind})` +
+          (facts ? `\n\n--- WIKIPEDIA (${facts.title}) ---\n${facts.text}` : ''),
         toolName: 'football_entity',
-        toolDescription: 'Return the identified football entity and its key data.',
+        toolDescription: 'Return the football entity and its key data.',
         schema: LOOKUP_SCHEMA,
         maxTokens: 1500,
       });
+      if (!res.data) return res;
+      return {
+        data: { ...res.data, kind: res.data.kind || id.data.kind, _grounded: !!facts, _wikiTitle: facts?.title },
+      };
+    };
   } else if (task === 'squad') {
     const team = clean(p.get('team'));
     const type = p.get('type') === 'national' ? 'national team' : 'club';
     if (team.length < 2) return NextResponse.json({ error: 'Team required' }, { status: 400 });
-    key = `squad|${team.toLowerCase()}|${type}|${lang}`;
-    run = () =>
-      llmJSON({
+    key = `${PROMPT_VERSION}|squad|${team.toLowerCase()}|${type}|${lang}`;
+    run = async () => {
+      // Squad tables on Wikipedia are current and need no AI at all
+      const wikiPlayers = await wikiSquad(team);
+      if (wikiPlayers.length >= 11) return { data: { players: wikiPlayers, source: 'Wikipedia' } };
+      const res = await llmJSON<any>({
         system: BASE_RULES(lang) + ' Return only real players. Omit anyone you are unsure about.',
         user: `Current squad of ${team} (${type}): up to 23 players.`,
         toolName: 'squad',
@@ -187,18 +230,8 @@ export async function GET(req: NextRequest) {
         schema: SQUAD_SCHEMA,
         maxTokens: 2000,
       });
-  } else if (task === 'fact') {
-    const day = clean(p.get('day'), 10) || today();
-    key = `fact|${day}|${lang}`;
-    run = () =>
-      llmJSON({
-        system: BASE_RULES(lang),
-        user: `Give one interesting, true football fact for ${day}. Vary the topic.`,
-        toolName: 'fun_fact',
-        toolDescription: 'Return a football fun fact.',
-        schema: FACT_SCHEMA,
-        maxTokens: 500,
-      });
+      return res.data ? { data: { ...res.data, source: 'AI' } } : res;
+    };
   } else {
     return NextResponse.json({ error: 'Unknown task' }, { status: 400 });
   }

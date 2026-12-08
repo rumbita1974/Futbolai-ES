@@ -34,12 +34,16 @@ export async function GET(request: NextRequest) {
       console.error(`[Proxy] API returned ${response.status}: ${response.statusText}`);
       return NextResponse.json(
         { error: `API returned ${response.status}`, details: await response.text() },
-        { status: response.status }
+        { status: response.status, headers: { 'Cache-Control': 'no-store' } }
       );
     }
     
     const data = await response.json();
-    return NextResponse.json(data);
+    // Share responses between all visitors for 10 minutes via Vercel's CDN:
+    // keeps us far below football-data's free limit of 10 requests/minute.
+    return NextResponse.json(data, {
+      headers: { 'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=3600' },
+    });
     
   } catch (error) {
     console.error('[Proxy] Error:', error);

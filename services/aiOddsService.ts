@@ -108,7 +108,7 @@ const generateOdds = (homeTeam: string, awayTeam: string, league: string) => {
     home: (1 / homeWinProb * margin).toFixed(2),
     draw: (1 / drawProb * margin).toFixed(2),
     away: (1 / awayWinProb * margin).toFixed(2),
-    provider: 'Bet365'
+    provider: 'Simulated (not real odds)'
   };
 };
 
