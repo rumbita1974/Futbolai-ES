@@ -1,0 +1,173 @@
+From f16f347ba58305f41e249e7eef484a7e7fe27163 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 20:16:59 +0100
+Subject: [PATCH] Cleaner Wikipedia-only fallback; Spanish fallback
+
+Live test after update 7: Groq's free daily quota ran out after today's heavy
+testing, and the Wikipedia-only fallback kept searches working. Its output
+needed polish:
+- stop reading Honours at Friendly/Awards/Chronology/Summary (no Copa Newton etc.)
+- strip '(record)' and duplicated '(N)' counts
+- Spanish: competition names translated and the summary taken from the Spanish
+  Wikipedia article
+Cache version v10.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts     |  9 ++++++---
+ app/page.tsx            |  2 +-
+ lib/wiki.ts             | 41 +++++++++++++++++++++++++++++++----------
+ services/groqService.ts |  2 +-
+ 4 files changed, 39 insertions(+), 15 deletions(-)
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index ecf871e..282abd1 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -16,7 +16,7 @@
+ 
+ import { NextRequest, NextResponse } from 'next/server';
+ import { llmJSON } from '@/lib/llm';
+-import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish } from '@/lib/wiki';
++import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish, wikiIntroEs } from '@/lib/wiki';
+ 
+ export const runtime = 'nodejs';
+ // Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
+@@ -25,7 +25,7 @@ export const maxDuration = 45;
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
+-const PROMPT_VERSION = 'v9'; // bump to invalidate cached answers after prompt changes
++const PROMPT_VERSION = 'v10'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -207,7 +207,10 @@ export async function GET(req: NextRequest) {
+       if (!res.data) {
+         // AI failed (free limit, cut-off or invalid answer): build the result from Wikipedia alone
+         if (facts) {
+-          return { data: { ...lookupFromWiki(facts, id.data.kind, id.data.country), _grounded: true, _wikiTitle: facts.title, _fallback: true } };
++          const introEs = lang === 'es' ? await wikiIntroEs(facts.title) : undefined;
++          return {
++            data: { ...lookupFromWiki(facts, id.data.kind, id.data.country, lang, introEs), _grounded: true, _wikiTitle: facts.title, _fallback: true },
++          };
+         }
+         return res;
+       }
+diff --git a/app/page.tsx b/app/page.tsx
+index 5cf716e..68690b7 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -66,7 +66,7 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v9_'; // bump when search logic changes; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v10_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
+ 
+diff --git a/lib/wiki.ts b/lib/wiki.ts
+index dee87ac..f7e54b8 100644
+--- a/lib/wiki.ts
++++ b/lib/wiki.ts
+@@ -131,8 +131,8 @@ async function wikiHonours(title: string): Promise<string> {
+     .replace(/^[\]\[|\s]+$/gm, '') // leftovers of image captions
+     .replace(/\n{2,}/g, '\n')
+     .trim();
+-  // Individual awards are not titles and are long: drop them
+-  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records)\b/im);
++  // Individual awards, friendly/minor trophies and summary tables are not major titles: drop them
++  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records|Friendly|Friendlies|Minor|Other|Chronology|Summary|Youth|Women)\b/im);
+   const titles = cut > 0 ? text.slice(0, cut) : text;
+   // Shorten very long season lists (clubs with 30+ league titles) but keep the count
+   const compact = titles
+@@ -239,6 +239,8 @@ function field(f: WikiFacts, re: RegExp): string | undefined {
+   return hit?.[1];
+ }
+ 
++const tidyYears = (y: string) => y.replace(/\(record\)/gi, '').replace(/\s+\)/g, ')').replace(/\s{2,}/g, ' ').trim();
++
+ /** "* La Liga: 2022–23, 2024–25; runner-up: 2023" and "* FIFA World Cup / ** Champions (3): 1978, ..." -> ["La Liga (2022–23, 2024–25)", "FIFA World Cup (1978, ...)"] */
+ export function honoursToTitles(honours: string): string[] {
+   const out: string[] = [];
+@@ -246,23 +248,25 @@ export function honoursToTitles(honours: string): string[] {
+   for (const raw of honours.split('\n')) {
+     const line = raw.trim();
+     const sub = /^\*\*\s*(?:Champions|Winners?)\s*(?:\(\d+\))?\s*:\s*(.+)$/i.exec(line);
+-    if (sub && lastComp) { out.push(`${lastComp} (${sub[1].trim()})`); continue; }
++    if (sub && lastComp) { out.push(`${lastComp} (${tidyYears(sub[1])})`); continue; }
+     const item = /^\*\s*([^:*]+?)\s*:\s*(.+)$/.exec(line);
+     if (item) {
+       if (/runner|third|fourth|finalist|nominee|top scorer|player of|team of|award|best/i.test(item[1])) continue;
+-      const years = item[2].split(';')[0].trim();
+-      if (/^\d/.test(years)) out.push(`${item[1].trim()} (${years})`);
++      const years = tidyYears(item[2].split(';')[0]);
++      if (/^\d/.test(years)) out.push(`${item[1].replace(/\s*\(\d+\)\s*$/, '').trim()} (${years})`);
+       continue;
+     }
+     const head = /^\*\s*([^:*]+)$/.exec(line);
+-    if (head) lastComp = head[1].trim();
++    if (head) lastComp = head[1].replace(/\s*\(\d+\)\s*$/, '').trim();
+   }
+   return out.slice(0, 25);
+ }
+ 
+-export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): any {
+-  const titles = honoursToTitles(f.honours);
+-  const summary = f.intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
++export function lookupFromWiki(f: WikiFacts, kind: string, country?: string, lang = 'en', introEs?: string): any {
++  const raw = honoursToTitles(f.honours);
++  const titles = lang === 'es' ? raw.map(titleToSpanish) : raw;
++  const intro = lang === 'es' && introEs ? introEs : f.intro;
++  const summary = intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
+   if (kind === 'player') {
+     const timeline: Array<{ team: string; years: string }> = [];
+     for (let i = 1; i <= 15; i++) {
+@@ -284,7 +288,7 @@ export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): an
+       },
+     };
+   }
+-  const wc = titles.find((t) => /^FIFA World Cup\b/i.test(t));
++  const wc = titles.find((t) => /^(FIFA World Cup|Copa Mundial de la FIFA)\b/i.test(t));
+   return {
+     kind, name: field(f, /^name$/i) || f.title, country, confidence: 70,
+     team: {
+@@ -318,3 +322,20 @@ export function titleToSpanish(t: string): string {
+   const hit = TITLE_ES.find(([re]) => re.test(name));
+   return (hit ? hit[1] : name) + rest;
+ }
++
++/** Intro of the Spanish Wikipedia article linked to an English one (for the Spanish site). */
++export async function wikiIntroEs(enTitle: string): Promise<string> {
++  const ll = await wiki(`action=query&prop=langlinks&lllang=es&titles=${encodeURIComponent(enTitle)}`);
++  const esTitle = ll?.query?.pages?.[0]?.langlinks?.[0]?.title;
++  if (!esTitle) return '';
++  try {
++    const res = await fetch(
++      `https://es.wikipedia.org/w/api.php?format=json&formatversion=2&redirects=1&origin=*&action=query&prop=extracts&exintro=1&explaintext=1&exchars=1200&titles=${encodeURIComponent(esTitle)}`,
++      { headers: HEADERS, signal: AbortSignal.timeout(8000) }
++    );
++    const j = await res.json();
++    return String(j?.query?.pages?.[0]?.extract || '').replace(/\s+/g, ' ').trim();
++  } catch {
++    return '';
++  }
++}
+diff --git a/services/groqService.ts b/services/groqService.ts
+index 2c88f78..4e41f6e 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -126,7 +126,7 @@ interface LookupResult {
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '9' }).toString()}`);
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '10' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+-- 
+2.43.0
+

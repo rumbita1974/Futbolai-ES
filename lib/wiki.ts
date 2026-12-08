@@ -131,8 +131,8 @@ async function wikiHonours(title: string): Promise<string> {
     .replace(/^[\]\[|\s]+$/gm, '') // leftovers of image captions
     .replace(/\n{2,}/g, '\n')
     .trim();
-  // Individual awards are not titles and are long: drop them
-  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records)\b/im);
+  // Individual awards, friendly/minor trophies and summary tables are not major titles: drop them
+  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records|Friendly|Friendlies|Minor|Other|Chronology|Summary|Youth|Women)\b/im);
   const titles = cut > 0 ? text.slice(0, cut) : text;
   // Shorten very long season lists (clubs with 30+ league titles) but keep the count
   const compact = titles
@@ -239,6 +239,8 @@ function field(f: WikiFacts, re: RegExp): string | undefined {
   return hit?.[1];
 }
 
+const tidyYears = (y: string) => y.replace(/\(record\)/gi, '').replace(/\s+\)/g, ')').replace(/\s{2,}/g, ' ').trim();
+
 /** "* La Liga: 2022–23, 2024–25; runner-up: 2023" and "* FIFA World Cup / ** Champions (3): 1978, ..." -> ["La Liga (2022–23, 2024–25)", "FIFA World Cup (1978, ...)"] */
 export function honoursToTitles(honours: string): string[] {
   const out: string[] = [];
@@ -246,23 +248,25 @@ export function honoursToTitles(honours: string): string[] {
   for (const raw of honours.split('\n')) {
     const line = raw.trim();
     const sub = /^\*\*\s*(?:Champions|Winners?)\s*(?:\(\d+\))?\s*:\s*(.+)$/i.exec(line);
-    if (sub && lastComp) { out.push(`${lastComp} (${sub[1].trim()})`); continue; }
+    if (sub && lastComp) { out.push(`${lastComp} (${tidyYears(sub[1])})`); continue; }
     const item = /^\*\s*([^:*]+?)\s*:\s*(.+)$/.exec(line);
     if (item) {
       if (/runner|third|fourth|finalist|nominee|top scorer|player of|team of|award|best/i.test(item[1])) continue;
-      const years = item[2].split(';')[0].trim();
-      if (/^\d/.test(years)) out.push(`${item[1].trim()} (${years})`);
+      const years = tidyYears(item[2].split(';')[0]);
+      if (/^\d/.test(years)) out.push(`${item[1].replace(/\s*\(\d+\)\s*$/, '').trim()} (${years})`);
       continue;
     }
     const head = /^\*\s*([^:*]+)$/.exec(line);
-    if (head) lastComp = head[1].trim();
+    if (head) lastComp = head[1].replace(/\s*\(\d+\)\s*$/, '').trim();
   }
   return out.slice(0, 25);
 }
 
-export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): any {
-  const titles = honoursToTitles(f.honours);
-  const summary = f.intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
+export function lookupFromWiki(f: WikiFacts, kind: string, country?: string, lang = 'en', introEs?: string): any {
+  const raw = honoursToTitles(f.honours);
+  const titles = lang === 'es' ? raw.map(titleToSpanish) : raw;
+  const intro = lang === 'es' && introEs ? introEs : f.intro;
+  const summary = intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
   if (kind === 'player') {
     const timeline: Array<{ team: string; years: string }> = [];
     for (let i = 1; i <= 15; i++) {
@@ -284,7 +288,7 @@ export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): an
       },
     };
   }
-  const wc = titles.find((t) => /^FIFA World Cup\b/i.test(t));
+  const wc = titles.find((t) => /^(FIFA World Cup|Copa Mundial de la FIFA)\b/i.test(t));
   return {
     kind, name: field(f, /^name$/i) || f.title, country, confidence: 70,
     team: {
@@ -317,4 +321,21 @@ export function titleToSpanish(t: string): string {
   const rest = m ? ' ' + m[2] : '';
   const hit = TITLE_ES.find(([re]) => re.test(name));
   return (hit ? hit[1] : name) + rest;
+}
+
+/** Intro of the Spanish Wikipedia article linked to an English one (for the Spanish site). */
+export async function wikiIntroEs(enTitle: string): Promise<string> {
+  const ll = await wiki(`action=query&prop=langlinks&lllang=es&titles=${encodeURIComponent(enTitle)}`);
+  const esTitle = ll?.query?.pages?.[0]?.langlinks?.[0]?.title;
+  if (!esTitle) return '';
+  try {
+    const res = await fetch(
+      `https://es.wikipedia.org/w/api.php?format=json&formatversion=2&redirects=1&origin=*&action=query&prop=extracts&exintro=1&explaintext=1&exchars=1200&titles=${encodeURIComponent(esTitle)}`,
+      { headers: HEADERS, signal: AbortSignal.timeout(8000) }
+    );
+    const j = await res.json();
+    return String(j?.query?.pages?.[0]?.extract || '').replace(/\s+/g, ' ').trim();
+  } catch {
+    return '';
+  }
 }

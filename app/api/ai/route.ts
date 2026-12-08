@@ -16,7 +16,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { llmJSON } from '@/lib/llm';
-import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish } from '@/lib/wiki';
+import { wikiFacts, wikiSquad, lookupFromWiki, honoursToTitles, titleToSpanish, wikiIntroEs } from '@/lib/wiki';
 
 export const runtime = 'nodejs';
 // Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
@@ -25,7 +25,7 @@ export const maxDuration = 45;
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
-const PROMPT_VERSION = 'v9'; // bump to invalidate cached answers after prompt changes
+const PROMPT_VERSION = 'v10'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -207,7 +207,10 @@ export async function GET(req: NextRequest) {
       if (!res.data) {
         // AI failed (free limit, cut-off or invalid answer): build the result from Wikipedia alone
         if (facts) {
-          return { data: { ...lookupFromWiki(facts, id.data.kind, id.data.country), _grounded: true, _wikiTitle: facts.title, _fallback: true } };
+          const introEs = lang === 'es' ? await wikiIntroEs(facts.title) : undefined;
+          return {
+            data: { ...lookupFromWiki(facts, id.data.kind, id.data.country, lang, introEs), _grounded: true, _wikiTitle: facts.title, _fallback: true },
+          };
         }
         return res;
       }

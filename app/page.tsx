@@ -66,7 +66,7 @@ export default function HomePage() {
   };
 
   // Cache management
-  const CACHE_PREFIX = 'fai_v9_'; // bump when search logic changes; old cached entries are ignored
+  const CACHE_PREFIX = 'fai_v10_'; // bump when search logic changes; old cached entries are ignored
   const cacheKeyFor = (query: string, team: boolean) =>
     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
 
