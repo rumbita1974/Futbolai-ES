@@ -1,0 +1,278 @@
+From 52a5baa31613d0c3d4f43fd52a008ccd6e1e7863 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 18:43:09 +0100
+Subject: [PATCH] Titles from Wikipedia Honours; real squads only; show squad;
+ hide stale rankings
+
+- Live test after update 2: clubs/coaches correct, but titles still invented
+  (Mbappe 'World Cup 2022, 2026', Real Madrid '5 Europa League')
+- wikiFacts now includes the article's Honours section (titles only, long
+  season lists compressed); the AI must take every title from it
+- preferredFoot only when the facts state it
+- Squads: look up by Wikipedia title (not 'Argentina' = the country page);
+  no AI-invented squads any more (it listed retired/non-existent players)
+- Team card now shows the current squad (it was fetched but never displayed)
+- Hard-coded 2025 FIFA/IFFHS ranking badges hidden (out of date)
+- Cache version v5 so wrong cached answers are not served
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts                  | 42 ++++++----------------
+ app/page.tsx                         |  2 +-
+ components/EnhancedSearchResults.tsx | 22 ++++++++++--
+ lib/wiki.ts                          | 53 +++++++++++++++++++++++++---
+ services/groqService.ts              |  7 ++--
+ 5 files changed, 85 insertions(+), 41 deletions(-)
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index 5ec2474..686593c 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -23,7 +23,7 @@ export const runtime = 'nodejs';
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
+-const PROMPT_VERSION = 'v3'; // bump to invalidate cached answers after prompt changes
++const PROMPT_VERSION = 'v5'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -110,10 +110,10 @@ const LOOKUP_SCHEMA = {
+         stadium: str,
+         foundedYear: num,
+         summary: { ...str, description: '2-3 sentences' },
+-        worldCup: { ...strList, description: 'World Cup titles with years (national teams)' },
+-        continental: strList,
+-        domestic: strList,
+-        international: strList,
++        worldCup: { ...strList, description: 'National teams only: one year per World Cup won, e.g. ["2010", "2026"]' },
++        continental: { ...strList, description: 'e.g. "UEFA European Championship (1964, 2008, 2012, 2024)", "UEFA Champions League (15)"' },
++        domestic: { ...strList, description: 'e.g. "La Liga (36)", "Copa del Rey (20)"' },
++        international: { ...strList, description: 'Worldwide club titles e.g. "FIFA Club World Cup (5)", or other global titles' },
+       },
+       required: ['coach', 'summary'],
+     },
+@@ -121,21 +121,6 @@ const LOOKUP_SCHEMA = {
+   required: ['kind', 'name', 'confidence'],
+ };
+ 
+-const SQUAD_SCHEMA = {
+-  type: 'object',
+-  properties: {
+-    players: {
+-      type: 'array',
+-      items: {
+-        type: 'object',
+-        properties: { name: str, position: str, nationality: str, age: num },
+-        required: ['name', 'position'],
+-      },
+-    },
+-  },
+-  required: ['players'],
+-};
+-
+ const IDENTIFY_SCHEMA = {
+   type: 'object',
+   properties: {
+@@ -197,7 +182,9 @@ export async function GET(req: NextRequest) {
+             ? ` CURRENT FACTS FROM WIKIPEDIA are given below. They are up to date and OVERRIDE your own memory ` +
+               `(your training data is old): current club, coach, titles and years must come from them. ` +
+               `Infobox lines like "years5: 2024– / clubs5: Real Madrid" give the career; "World cup best: Champions (2010, 2026)" gives title years. ` +
+-              `List only trophies actually won (never runner-up places as titles). If the facts do not mention something, omit it.`
++              `TITLES: take every trophy ONLY from the HONOURS SECTION when it is present; copy its years exactly; ` +
++              `never list runner-up, third place or individual nominations as titles, and never add titles that are not in it. ` +
++              `preferredFoot: "Unknown" unless the facts state it. If the facts do not mention something, omit it.`
+             : ` No reference facts were found: only state things you are sure are still true, omit the rest.`) +
+           ` Fill "player" only for players and "team" only for clubs/national teams.`,
+         user:
+@@ -221,16 +208,9 @@ export async function GET(req: NextRequest) {
+     run = async () => {
+       // Squad tables on Wikipedia are current and need no AI at all
+       const wikiPlayers = await wikiSquad(team);
+-      if (wikiPlayers.length >= 11) return { data: { players: wikiPlayers, source: 'Wikipedia' } };
+-      const res = await llmJSON<any>({
+-        system: BASE_RULES(lang) + ' Return only real players. Omit anyone you are unsure about.',
+-        user: `Current squad of ${team} (${type}): up to 23 players.`,
+-        toolName: 'squad',
+-        toolDescription: 'Return the current squad.',
+-        schema: SQUAD_SCHEMA,
+-        maxTokens: 2000,
+-      });
+-      return res.data ? { data: { ...res.data, source: 'AI' } } : res;
++      // No AI fallback: the free models invent squads (retired or non-existent players).
++      // Better to show no squad than a wrong one.
++      return { data: { players: wikiPlayers.length >= 11 ? wikiPlayers : [], source: 'Wikipedia' } };
+     };
+   } else {
+     return NextResponse.json({ error: 'Unknown task' }, { status: 400 });
+diff --git a/app/page.tsx b/app/page.tsx
+index ecdc53a..381ad08 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -55,7 +55,7 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v3_'; // bump when search logic changes; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v4_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
+ 
+diff --git a/components/EnhancedSearchResults.tsx b/components/EnhancedSearchResults.tsx
+index 527dde2..fc6be22 100644
+--- a/components/EnhancedSearchResults.tsx
++++ b/components/EnhancedSearchResults.tsx
+@@ -432,8 +432,9 @@ export default function EnhancedSearchResults({
+         {/* TEAM RESULTS - REMOVED Data Source Info */}
+         {safeTeams.map((team, idx) => {
+           const isNational = isNationalTeam(team);
+-          const fifaRanking = isNational ? getFifaRanking(team.name) : undefined;
+-          const iffhsRanking = !isNational ? getIffhsRanking(team.name) : undefined;
++          // Hard-coded 2025 rankings were out of date (e.g. Argentina shown #1): hidden until a live source is added
++          const fifaRanking: number | undefined = undefined;
++          const iffhsRanking: { world: number; continent: number; year: number } | undefined = undefined;
+           const achievements = parseAchievements(team);
+           const isExpanded = expandedTeam === team.name;
+           
+@@ -555,6 +556,23 @@ export default function EnhancedSearchResults({
+                   </div>
+                 </div>
+ 
++                {/* Current squad (from Wikipedia / football-data) */}
++                {idx === 0 && safePlayers.length > 0 && (
++                  <div className="mt-6 pt-4 border-t border-gray-200">
++                    <p className="text-sm font-medium text-gray-600 mb-3">👥 Current squad ({safePlayers.length})</p>
++                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
++                      {safePlayers.map((p, i) => (
++                        <div key={`${p.name}-${i}`} className="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-lg text-sm">
++                          <span className="font-medium text-gray-800 truncate">{p.name}</span>
++                          <span className="text-xs text-gray-500 ml-2 whitespace-nowrap">
++                            {p.position}{p.age ? ` · ${p.age}` : ''}
++                          </span>
++                        </div>
++                      ))}
++                    </div>
++                  </div>
++                )}
++
+                 {/* REMOVED Data Source section */}
+               </div>
+             </div>
+diff --git a/lib/wiki.ts b/lib/wiki.ts
+index 4856cd9..051c689 100644
+--- a/lib/wiki.ts
++++ b/lib/wiki.ts
+@@ -104,9 +104,52 @@ async function resolveTitle(title: string, fallbackSearch: string): Promise<stri
+   return hit?.title || null;
+ }
+ 
++// Plain-text "Honours" section: the authoritative, current list of titles won.
++async function wikiHonours(title: string): Promise<string> {
++  const sections = await wiki(`action=parse&prop=sections&page=${encodeURIComponent(title)}`);
++  const sec = (sections?.parse?.sections || []).find((x: any) =>
++    /^honou?rs$/i.test(String(x.line).replace(/<[^>]+>/g, '').trim())
++  );
++  if (!sec) return '';
++  const page = await wiki(`action=parse&prop=wikitext&section=${sec.index}&page=${encodeURIComponent(title)}`);
++  let w: string = page?.parse?.wikitext || '';
++  // flatten wikitables: drop attributes and markup, keep cell text
++  w = w
++    .replace(/^\s*\{\|.*$/gm, '')
++    .replace(/^\s*\|\}.*$/gm, '')
++    .replace(/^\s*\|-.*$/gm, '')
++    .replace(/^\s*\|\+.*$/gm, '')
++    .replace(/(?:style|class|scope|rowspan|colspan|align|width)\s*=\s*"[^"]*"\s*;?\s*\|?/gi, '')
++    .replace(/\[\[(?:File|Image):[^\]]*\]\]/gi, '')
++    .replace(/^thumb\|.*$/gim, '');
++  const text = cleanWikitext(w.replace(/\n/g, ' ⏎ '))
++    .replace(/\s*⏎\s*/g, '\n')
++    .replace(/^[!|]\s*/gm, '')
++    .replace(/\s*(\|\||!!)\s*/g, ' | ')
++    .replace(/\n{2,}/g, '\n')
++    .replace(/^=+\s*Honou?rs\s*=+\n?/i, '')
++    .replace(/^[\]\[|\s]+$/gm, '') // leftovers of image captions
++    .replace(/\n{2,}/g, '\n')
++    .trim();
++  // Individual awards are not titles and are long: drop them
++  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records)\b/im);
++  const titles = cut > 0 ? text.slice(0, cut) : text;
++  // Shorten very long season lists (clubs with 30+ league titles) but keep the count
++  const compact = titles
++    .split('\n')
++    .map((line) => {
++      const items = line.split(/,\s*/);
++      if (items.length <= 8) return line;
++      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [${items.length} in total]`;
++    })
++    .join('\n');
++  return compact.slice(0, 2600);
++}
++
+ export interface WikiFacts {
+   title: string;
+   text: string; // compact fact sheet for the AI prompt
++  hasHonours: boolean;
+ }
+ 
+ /** Current facts (infobox + intro) for a player/club/national team. */
+@@ -114,9 +157,10 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
+   const resolved = await resolveTitle(title, searchHint);
+   if (!resolved) return null;
+ 
+-  const [lead, intro] = await Promise.all([
++  const [lead, intro, honours] = await Promise.all([
+     wiki(`action=parse&prop=wikitext&section=0&page=${encodeURIComponent(resolved)}`),
+-    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1500&titles=${encodeURIComponent(resolved)}`),
++    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1200&titles=${encodeURIComponent(resolved)}`),
++    wikiHonours(resolved),
+   ]);
+ 
+   const fields = infobox(lead?.parse?.wikitext || '');
+@@ -128,8 +172,9 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
+     if (text.length > 2200) break;
+     text += `${k}: ${v}\n`;
+   }
+-  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1400)}`;
+-  return { title: resolved, text };
++  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1000)}`;
++  if (honours) text += `\n\nHONOURS SECTION (complete list of titles):\n${honours}`;
++  return { title: resolved, text, hasHonours: !!honours };
+ }
+ 
+ export interface WikiSquadPlayer {
+diff --git a/services/groqService.ts b/services/groqService.ts
+index 45df14b..de5ee48 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -126,7 +126,7 @@ interface LookupResult {
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '3' }).toString()}`);
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '5' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+@@ -609,7 +609,8 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+     }
+     if (result.players.length === 0) {
+       steps.push('📚 Squad from Wikipedia...');
+-      result.players = await generateAISquad(t.name, t.type, language);
++      // Use the Wikipedia article title: "Argentina" is the country's article, not the team's
++      result.players = await generateAISquad(lookup?._wikiTitle || t.name, t.type, language);
+     }
+     return {
+       players: result.players,
+@@ -653,7 +654,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+     _verified: !!lookup._grounded,
+     _confidence: lookup.confidence,
+   };
+-  const aiPlayers = await generateAISquad(name, teamType, language);
++  const aiPlayers = await generateAISquad(lookup._wikiTitle || name, teamType, language);
+ 
+   return {
+     players: aiPlayers,
+-- 
+2.43.0
+

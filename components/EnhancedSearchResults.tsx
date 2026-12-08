@@ -432,8 +432,9 @@ export default function EnhancedSearchResults({
         {/* TEAM RESULTS - REMOVED Data Source Info */}
         {safeTeams.map((team, idx) => {
           const isNational = isNationalTeam(team);
-          const fifaRanking = isNational ? getFifaRanking(team.name) : undefined;
-          const iffhsRanking = !isNational ? getIffhsRanking(team.name) : undefined;
+          // Hard-coded 2025 rankings were out of date (e.g. Argentina shown #1): hidden until a live source is added
+          const fifaRanking: number | undefined = undefined;
+          const iffhsRanking: { world: number; continent: number; year: number } | undefined = undefined;
           const achievements = parseAchievements(team);
           const isExpanded = expandedTeam === team.name;
           
@@ -554,6 +555,23 @@ export default function EnhancedSearchResults({
                     </div>
                   </div>
                 </div>
+
+                {/* Current squad (from Wikipedia / football-data) */}
+                {idx === 0 && safePlayers.length > 0 && (
+                  <div className="mt-6 pt-4 border-t border-gray-200">
+                    <p className="text-sm font-medium text-gray-600 mb-3">👥 Current squad ({safePlayers.length})</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {safePlayers.map((p, i) => (
+                        <div key={`${p.name}-${i}`} className="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-lg text-sm">
+                          <span className="font-medium text-gray-800 truncate">{p.name}</span>
+                          <span className="text-xs text-gray-500 ml-2 whitespace-nowrap">
+                            {p.position}{p.age ? ` · ${p.age}` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* REMOVED Data Source section */}
               </div>
