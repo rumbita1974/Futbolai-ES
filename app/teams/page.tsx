@@ -255,7 +255,13 @@ export default function TeamsPage() {
       console.log(`${forceFresh ? 'FRESH ' : ''}${isAutoSearch ? 'Auto-' : ''}Searching team for:`, query);
       
       // Search with isTeamSearch = true for ALL searches on the teams page
-      const result = await searchWithGROQ(query, language, forceFresh, true);
+      // read the saved language at search time: during the first render 'language' is still 'en'
+      let lang: string = language;
+      try {
+        const saved = localStorage.getItem('futbolai-language');
+        if (saved === 'es' || saved === 'en') lang = saved;
+      } catch {}
+      const result = await searchWithGROQ(query, lang, forceFresh, true);
       
       console.log(`✅ Search completed | Source: ${result._metadata?.source} | Confidence: ${result._metadata?.confidence}% | Verified: ${result._metadata?.verified}`);
       

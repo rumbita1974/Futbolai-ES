@@ -1,0 +1,927 @@
+From d8eb676ce6bd8045e79293b49879dd752c146328 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 19:17:17 +0100
+Subject: [PATCH 1/2] Fix coach shown as a player whose surname matches a
+ manager
+
+Live test: Argentina's coach displayed as Giuliano Simeone (a forward) because
+getTeamManager treated any squad player whose name contained a manager's surname
+as the coach. The team's own coach (Wikipedia/football-data) now comes first and
+the name-guessing rule is removed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ components/EnhancedSearchResults.tsx | 46 ++++++----------------------
+ 1 file changed, 9 insertions(+), 37 deletions(-)
+
+diff --git a/components/EnhancedSearchResults.tsx b/components/EnhancedSearchResults.tsx
+index fe8d6ce..6b6a5b8 100644
+--- a/components/EnhancedSearchResults.tsx
++++ b/components/EnhancedSearchResults.tsx
+@@ -141,45 +141,17 @@ export default function EnhancedSearchResults({
+     const teamName = team.name;
+     const teamNameLower = teamName.toLowerCase();
+     
+-    // PRIORITY 1: Check players array from TheSportsDB
+-    if (safePlayers.length > 0) {
+-      // Look for someone explicitly marked as manager/coach
+-      const managerFromPlayers = safePlayers.find(p => {
+-        const position = p.position?.toLowerCase() || '';
+-        const name = p.name?.toLowerCase() || '';
+-        
+-        // Check position
+-        if (position.includes('manager') || position.includes('coach') || position.includes('trainer')) {
+-          // Check if they belong to this team
+-          const playerTeam = p.currentTeam?.toLowerCase() || '';
+-          return playerTeam.includes(teamNameLower) || teamNameLower.includes(playerTeam);
+-        }
+-        
+-        // Check for known manager names
+-        const managerNames = [
+-          'ancelotti', 'guardiola', 'klopp', 'arteta', 'emery', 'mourinho',
+-          'simeone', 'deschamps', 'southgate', 'flick', 'tuchel', 'nagelsmann',
+-          'xavi', 'inzaghi', 'spalletti', 'scaloni', 'arbeloa', 'ten hag',
+-          'enrique', 'rodgers', 'conte', 'allegri', 'pochettino', 'zidane',
+-          'kompany', 'alonso', 'motta', 'conceição', 'maresca', 'slot',
+-          'postecoglou', 'howe', 'valverde', 'alguacil', 'corberán', 'pimienta',
+-          'rose', 'baroni', 'ranieri', 'hütter', 'sage', 'dorival', 'battista'
+-        ];
+-        
+-        return managerNames.some(manager => name.includes(manager)) &&
+-               (p.currentTeam?.toLowerCase().includes(teamNameLower) || teamNameLower.includes(p.currentTeam?.toLowerCase() || ''));
+-      });
+-      
+-      if (managerFromPlayers) {
+-        return managerFromPlayers.name;
+-      }
+-    }
+-    
+-    // PRIORITY 2: Check team.currentCoach from football-data
+-    if (team.currentCoach && team.currentCoach !== 'Unknown' && team.currentCoach !== '') {
++    // PRIORITY 1: coach supplied with the team (Wikipedia-backed lookup / football-data)
++    if (team.currentCoach && !/^(unknown|information not available)$/i.test(team.currentCoach.trim())) {
+       return team.currentCoach;
+     }
+-    
++
++    // PRIORITY 2: someone in the squad explicitly listed as manager/coach.
++    // (The old rule also matched any PLAYER whose name contained a manager's surname,
++    //  e.g. forward Giuliano Simeone was shown as Argentina's coach. Removed.)
++    const coachInSquad = safePlayers.find((p) => /manager|coach|trainer/i.test(p.position || ''));
++    if (coachInSquad) return coachInSquad.name;
++
+     // PRIORITY 3: Check Wikipedia/GROQ data in _metadata
+     if (_metadata?.managers && _metadata.managers[teamName]) {
+       return _metadata.managers[teamName];
+-- 
+2.43.0
+
+
+From c14d8795cbf3c5c96787a2f00bdfecff5b845094 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 19:59:11 +0100
+Subject: [PATCH 2/2] Spanish version: searches and interface in Spanish
+
+Diagnosis on the live site with Spanish selected:
+- searches started from a link (?search=, World Cup group buttons) were sent with
+  lang=en: the page reads the language before the saved choice is loaded
+- typed searches sent lang=es but position, nationality and trophy names came
+  back in English
+- menu, search page and result cards were hard-coded English
+
+Fixes: language read at search time (home + teams pages); AI told to write every
+field in Spanish incl. positions/nationality/competition names; positions from
+Wikipedia squads translated in the UI; menu (desktop + mobile), search page and
+result cards use Spanish text; localized error messages; cache version v7.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts                  |  10 ++-
+ app/layout.tsx                       |  13 ++--
+ app/page.tsx                         |  96 +++++++++++++------------
+ app/teams/page.tsx                   |   8 ++-
+ components/EnhancedSearchResults.tsx | 100 ++++++++++++++++-----------
+ components/MobileNav.tsx             |  13 ++--
+ components/T.tsx                     |  10 +++
+ services/groqService.ts              |  14 ++--
+ 8 files changed, 159 insertions(+), 105 deletions(-)
+ create mode 100644 components/T.tsx
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index 8b16b2d..f8f4dca 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -25,7 +25,7 @@ export const maxDuration = 45;
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
+-const PROMPT_VERSION = 'v6'; // bump to invalidate cached answers after prompt changes
++const PROMPT_VERSION = 'v7'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -136,7 +136,13 @@ const IDENTIFY_SCHEMA = {
+ const BASE_RULES = (lang: string) =>
+   `You are a precise football (soccer) database. Today is ${today()}. ` +
+   `Use your most recent knowledge; if something may have changed after your training data, omit the field or use "Unknown" rather than guess. ` +
+-  `Never invent statistics: omit a number when unsure. Write free-text fields in ${langName(lang)}; keep proper names in their usual form.`;
++  `Never invent statistics: omit a number when unsure. ` +
++  (lang === 'es'
++    ? `LANGUAGE: write EVERY text value in Spanish (Spain): summaries, position ("Centrocampista", "Delantero", "Defensa", "Portero", "Extremo"), ` +
++      `nationality ("Española", "Argentina", "Francesa"), and trophy/competition names in their usual Spanish form ` +
++      `("Copa Mundial de la FIFA (2010, 2026)", "Eurocopa (2024)", "Liga de Campeones de la UEFA (15)", "Copa América (2021, 2024)", "Copa del Rey (20)"). ` +
++      `Keep names of people and clubs unchanged.`
++    : `Write all text values in English; keep proper names in their usual form.`);
+ 
+ // ---------------------------------------------------------------------------
+ 
+diff --git a/app/layout.tsx b/app/layout.tsx
+index 7143034..8618554 100644
+--- a/app/layout.tsx
++++ b/app/layout.tsx
+@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
+ import { Inter } from 'next/font/google';
+ import './globals.css';
+ import MobileNav from '@/components/MobileNav';
++import T from '@/components/T';
+ import LanguageToggle from '@/components/LanguageToggle';
+ import { LanguageProvider } from '@/context/LanguageContext';
+ 
+@@ -159,7 +160,7 @@ export default function RootLayout({
+                       <h1 className="text-xl font-bold bg-gradient-to-r from-blue-400 to-green-400 bg-clip-text text-transparent">
+                         FutbolAI
+                       </h1>
+-                      <p className="text-xs text-gray-400">AI-Powered Football Intelligence</p>
++                      <p className="text-xs text-gray-400"><T en="AI-Powered Football Intelligence" es="Inteligencia futbolística con IA" /></p>
+                     </div>
+                   </a>
+                 </div>
+@@ -167,19 +168,19 @@ export default function RootLayout({
+                 {/* Desktop Navigation */}
+                 <div className="hidden md:flex items-center space-x-4">
+                   <a href="/" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
+-                    Home
++                    <T en="Home" es="Inicio" />
+                   </a>
+                   <a href="/world-cup" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
+-                    World Cup 2026
++                    <T en="World Cup 2026" es="Copa del Mundo 2026" />
+                   </a>
+                   <a href="/fantasy-odds" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
+-                    Fantasy & Odds
++                    <T en="Fantasy & Odds" es="Fantasía y Cuotas" />
+                   </a>
+                   <a href="/teams" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
+-                    Teams
++                    <T en="Teams" es="Equipos" />
+                   </a>
+                   <a href="/highlights" className="text-gray-300 hover:text-white font-medium px-3 py-2 rounded-lg hover:bg-gray-800/50 transition-colors">
+-                    Highlights
++                    <T en="Highlights" es="Destacados" />
+                   </a>
+                   
+                   {/* Language Toggle - client-side only, no URL change */}
+diff --git a/app/page.tsx b/app/page.tsx
+index 727c798..f6d1882 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -29,6 +29,17 @@ export default function HomePage() {
+   const router = useRouter();
+   const { t, language } = useTranslation();
+   
++  const tr = (en: string, es: string) => (language === 'es' ? es : en);
++  // The language state is still 'en' during the first render, so searches started from a URL
++  // (?search=...) went out in English. Read the saved choice at the moment of the search instead.
++  const currentLanguage = (): string => {
++    try {
++      const saved = typeof window !== 'undefined' ? localStorage.getItem('futbolai-language') : null;
++      if (saved === 'es' || saved === 'en') return saved;
++    } catch {}
++    return language;
++  };
++
+   const hasAutoSearchedRef = useRef(false);
+   const lastSearchTimeRef = useRef<number>(0);
+ 
+@@ -55,9 +66,9 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v6_'; // bump when search logic changes; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v7_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+-    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${language}`;
++    `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
+ 
+   const getCachedResult = (query: string, team: boolean): SearchResult | null => {
+     try {
+@@ -71,7 +82,7 @@ export default function HomePage() {
+       const now = Date.now();
+       
+       // Cache valid for 30 minutes
+-      if (now - cacheItem.timestamp < 30 * 60 * 1000 && cacheItem.language === language) {
++      if (now - cacheItem.timestamp < 30 * 60 * 1000 && cacheItem.language === currentLanguage()) {
+         return cacheItem.data;
+       }
+       
+@@ -90,7 +101,7 @@ export default function HomePage() {
+       const cacheItem = {
+         data,
+         timestamp: Date.now(),
+-        language
++        language: currentLanguage()
+       };
+       localStorage.setItem(cacheKey, JSON.stringify(cacheItem));
+     } catch (err) {
+@@ -114,7 +125,7 @@ export default function HomePage() {
+       clearSearchCache();
+       
+       setSearchResults(null);
+-      setSearchError('Cache cleared successfully.');
++      setSearchError(tr('Cache cleared successfully.', 'Caché borrada correctamente.'));
+       
+       setTimeout(() => {
+         setSearchError(null);
+@@ -169,7 +180,7 @@ export default function HomePage() {
+       }
+       
+       if (!result) {
+-        result = await searchWithGROQ(query, language, forceFresh, isTeamSearch);
++        result = await searchWithGROQ(query, currentLanguage(), forceFresh, isTeamSearch);
+         if (result && !result.error) {
+           setCachedResult(query, result, isTeamSearch);
+         }
+@@ -187,7 +198,7 @@ export default function HomePage() {
+       }
+     } catch (error: any) {
+       console.error('Search error:', error);
+-      setSearchError('Search failed. Please try again.');
++      setSearchError(tr('Search failed. Please try again.', 'La búsqueda falló. Inténtalo de nuevo.'));
+     } finally {
+       setLoading(false);
+     }
+@@ -243,8 +254,8 @@ export default function HomePage() {
+ 
+   const getSearchPlaceholder = () => {
+     return activeTab === 'team' 
+-      ? 'Search for a team (e.g., "Brazil", "Real Madrid")'
+-      : 'Search for a player (e.g., "Lionel Messi")';
++      ? tr('Search for a team (e.g., "Brazil", "Real Madrid")', 'Busca un equipo (ej.: "Brasil", "Real Madrid")')
++      : tr('Search for a player (e.g., "Lionel Messi")', 'Busca un jugador (ej.: "Lionel Messi")');
+   };
+ 
+   return (
+@@ -259,16 +270,16 @@ export default function HomePage() {
+                 </div>
+                 <div>
+                   <h3 className="font-bold text-gray-800">
+-                    Viewing group {comingFromGroup}
++                    {tr('Viewing group', 'Viendo el grupo')} {comingFromGroup}
+                   </h3>
+-                  <p className="text-gray-600 text-sm">World Cup 2026 group stage</p>
++                  <p className="text-gray-600 text-sm">{tr('World Cup 2026 group stage', 'Fase de grupos del Mundial 2026')}</p>
+                 </div>
+               </div>
+               <button
+                 onClick={handleBackToGroup}
+                 className="flex items-center justify-center px-4 py-2 bg-gradient-to-r from-blue-600 to-green-500 text-white rounded-lg hover:opacity-90 transition font-medium"
+               >
+-                ← Back to Group
++                {tr('← Back to Group', '← Volver al grupo')}
+               </button>
+             </div>
+           </div>
+@@ -279,20 +290,20 @@ export default function HomePage() {
+             FutbolAI ⚽
+           </h1>
+           <p className="text-lg text-gray-600 mb-6 max-w-3xl mx-auto">
+-            AI-powered football analytics with verified data sources
++            {tr('AI-powered football analytics with verified data sources', 'Análisis de fútbol con IA y fuentes de datos verificadas')}
+           </p>
+           <div className="flex flex-wrap justify-center gap-2 mb-6">
+             <span className="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-sm font-medium">
+-              🤖 AI Analysis
++              {tr('🤖 AI Analysis', '🤖 Análisis IA')}
+             </span>
+             <span className="px-3 py-1 bg-green-100 text-green-700 rounded-full text-sm font-medium">
+-              📊 Verified Data
++              {tr('📊 Verified Data', '📊 Datos verificados')}
+             </span>
+             <span className="px-3 py-1 bg-purple-100 text-purple-700 rounded-full text-sm font-medium">
+-              🎲 Fantasy & Odds
++              {tr('🎲 Fantasy & Odds', '🎲 Fantasía y cuotas')}
+             </span>
+             <span className="px-3 py-1 bg-red-100 text-red-700 rounded-full text-sm font-medium">
+-              📺 Highlights
++              {tr('📺 Highlights', '📺 Destacados')}
+             </span>
+           </div>
+         </div>
+@@ -306,7 +317,7 @@ export default function HomePage() {
+                   activeTab === 'player' ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+                 }`}
+               >
+-                👤 Player Search
++                {tr('👤 Player Search', '👤 Buscar jugadores')}
+               </button>
+               <button
+                 onClick={() => setActiveTab('team')}
+@@ -314,7 +325,7 @@ export default function HomePage() {
+                   activeTab === 'team' ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+                 }`}
+               >
+-                🏟️ Team Search
++                {tr('🏟️ Team Search', '🏟️ Buscar equipos')}
+               </button>
+             </div>
+           </div>
+@@ -335,7 +346,7 @@ export default function HomePage() {
+                 disabled={loading || !searchQuery.trim()}
+                 className="px-6 py-3 bg-blue-600 text-white font-semibold rounded-xl hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+               >
+-                {loading ? 'Searching...' : 'Search'}
++                {loading ? tr('Searching...', 'Buscando...') : tr('Search', 'Buscar')}
+               </button>
+             </div>
+           </form>
+@@ -347,19 +358,19 @@ export default function HomePage() {
+                 disabled={loading}
+                 className="px-3 py-1.5 text-sm bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 transition"
+               >
+-                🔄 Refresh Data
++                {tr('🔄 Refresh Data', '🔄 Actualizar datos')}
+               </button>
+               <button
+                 onClick={clearAllCache}
+                 className="px-3 py-1.5 text-sm bg-red-100 text-red-700 rounded-lg hover:bg-red-200 transition"
+               >
+-                🗑️ Clear Cache
++                {tr('🗑️ Clear Cache', '🗑️ Borrar caché')}
+               </button>
+             </div>
+           )}
+ 
+           <div className="mt-6">
+-            <p className="text-gray-500 text-sm text-center mb-3">Try these examples:</p>
++            <p className="text-gray-500 text-sm text-center mb-3">{tr('Try these examples:', 'Prueba estos ejemplos:')}</p>
+             <div className="flex flex-wrap justify-center gap-2">
+               {exampleSearches[activeTab].map(({ term, emoji }) => (
+                 <button
+@@ -381,13 +392,13 @@ export default function HomePage() {
+                 <span className="text-red-500">⚠️</span>
+               </div>
+               <div className="ml-3">
+-                <h3 className="font-medium text-red-800">Search Error</h3>
++                <h3 className="font-medium text-red-800">{tr('Search Error', 'Error de búsqueda')}</h3>
+                 <p className="text-red-700 mt-1">{searchError}</p>
+                 <button
+                   onClick={() => setSearchError(null)}
+                   className="mt-3 text-sm text-red-800 hover:text-red-900"
+                 >
+-                  Dismiss
++                  {tr('Dismiss', 'Cerrar')}
+                 </button>
+               </div>
+             </div>
+@@ -398,7 +409,7 @@ export default function HomePage() {
+           <div className="max-w-3xl mx-auto text-center py-12">
+             <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+             <p className="mt-4 text-gray-600">
+-              {activeTab === 'team' ? 'Analyzing team data...' : 'Analyzing player data...'}
++              {activeTab === 'team' ? tr('Analyzing team data...', 'Analizando datos del equipo...') : tr('Analyzing player data...', 'Analizando datos del jugador...')}
+             </p>
+           </div>
+         )}
+@@ -416,7 +427,7 @@ export default function HomePage() {
+         {!searchResults && !loading && !searchError && (
+           <div className="max-w-6xl mx-auto mt-12">
+             <h2 className="text-2xl font-bold text-center text-gray-800 mb-8">
+-              Football Intelligence Platform
++              {tr('Football Intelligence Platform', 'Plataforma de inteligencia futbolística')}
+             </h2>
+             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+               <a 
+@@ -424,10 +435,10 @@ export default function HomePage() {
+                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200"
+               >
+                 <div className="text-blue-600 text-4xl mb-4">⚽</div>
+-                <h3 className="text-xl font-bold text-gray-800 mb-3">World Cup 2026</h3>
+-                <p className="text-gray-600 mb-4">Groups, schedule, and team analysis</p>
++                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('World Cup 2026', 'Mundial 2026')}</h3>
++                <p className="text-gray-600 mb-4">{tr('Groups, schedule, and team analysis', 'Grupos, calendario y análisis de equipos')}</p>
+                 <div className="inline-block px-4 py-2 bg-blue-600 text-white rounded-lg font-medium">
+-                  View Schedule
++                  {tr('View Schedule', 'Ver calendario')}
+                 </div>
+               </a>
+               
+@@ -436,10 +447,10 @@ export default function HomePage() {
+                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200 cursor-pointer"
+               >
+                 <div className="text-purple-600 text-4xl mb-4">🎲</div>
+-                <h3 className="text-xl font-bold text-gray-800 mb-3">AI Fantasy & Odds</h3>
+-                <p className="text-gray-600 mb-4">Match predictions and betting analysis</p>
++                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('AI Fantasy & Odds', 'Fantasía y cuotas IA')}</h3>
++                <p className="text-gray-600 mb-4">{tr('Match predictions and betting analysis', 'Predicciones de partidos (demo)')}</p>
+                 <div className="inline-block px-4 py-2 bg-purple-600 text-white rounded-lg font-medium">
+-                  View Predictions
++                  {tr('View Predictions', 'Ver predicciones')}
+                 </div>
+               </button>
+               
+@@ -448,10 +459,10 @@ export default function HomePage() {
+                 className="bg-white rounded-xl shadow-lg p-6 text-center hover:shadow-xl transition border border-gray-200"
+               >
+                 <div className="text-green-600 text-4xl mb-4">📊</div>
+-                <h3 className="text-xl font-bold text-gray-800 mb-3">Match Highlights</h3>
+-                <p className="text-gray-600 mb-4">Latest results and live scores</p>
++                <h3 className="text-xl font-bold text-gray-800 mb-3">{tr('Match Highlights', 'Resultados y partidos')}</h3>
++                <p className="text-gray-600 mb-4">{tr('Latest results and live scores', 'Últimos resultados y próximos partidos')}</p>
+                 <div className="inline-block px-4 py-2 bg-green-600 text-white rounded-lg font-medium">
+-                  View Matches
++                  {tr('View Matches', 'Ver partidos')}
+                 </div>
+               </a>
+             </div>
+@@ -462,15 +473,14 @@ export default function HomePage() {
+                   <span className="text-2xl">✅</span>
+                 </div>
+                 <div className="ml-4">
+-                  <h3 className="text-lg font-bold text-gray-800">Verified Data Sources</h3>
++                  <h3 className="text-lg font-bold text-gray-800">{tr('Verified Data Sources', 'Fuentes de datos verificadas')}</h3>
+                   <p className="text-gray-600 mt-1">
+-                    We prioritize verified sources (SportsDB, Wikipedia) before using AI. 
+-                    AI fills in profiles and summaries where the data APIs have gaps.
++                    {tr('We use verified sources (Wikipedia, football-data.org) first; AI only organises that data into profiles and summaries.', 'Usamos primero fuentes verificadas (Wikipedia, football-data.org); la IA solo organiza esos datos en perfiles y resúmenes.')}
+                   </p>
+                   <div className="mt-3 flex flex-wrap gap-2">
+-                    <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">SportsDB</span>
++                    <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded text-xs">football-data.org</span>
+                     <span className="px-2 py-1 bg-green-100 text-green-700 rounded text-xs">Wikipedia</span>
+-                    <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded text-xs">AI Enhancement</span>
++                    <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded text-xs">{tr('AI Enhancement', 'Mejora con IA')}</span>
+                   </div>
+                 </div>
+               </div>
+@@ -481,10 +491,10 @@ export default function HomePage() {
+         <div className="mt-12 pt-8 border-t border-gray-200">
+           <div className="text-center text-gray-500 text-sm">
+             <p className="mb-2">
+-              ⚽ <span className="font-medium">FutbolAI - Your football analytics companion</span>
++              ⚽ <span className="font-medium">{tr('FutbolAI - Your football analytics companion', 'FutbolAI - Tu compañero de análisis futbolístico')}</span>
+             </p>
+             <p className="text-gray-400">
+-              Powered by verified data sources and AI analysis
++              {tr('Powered by verified data sources and AI analysis', 'Con fuentes de datos verificadas y análisis IA')}
+             </p>
+           </div>
+         </div>
+diff --git a/app/teams/page.tsx b/app/teams/page.tsx
+index 83000f9..caa81f2 100644
+--- a/app/teams/page.tsx
++++ b/app/teams/page.tsx
+@@ -255,7 +255,13 @@ export default function TeamsPage() {
+       console.log(`${forceFresh ? 'FRESH ' : ''}${isAutoSearch ? 'Auto-' : ''}Searching team for:`, query);
+       
+       // Search with isTeamSearch = true for ALL searches on the teams page
+-      const result = await searchWithGROQ(query, language, forceFresh, true);
++      // read the saved language at search time: during the first render 'language' is still 'en'
++      let lang: string = language;
++      try {
++        const saved = localStorage.getItem('futbolai-language');
++        if (saved === 'es' || saved === 'en') lang = saved;
++      } catch {}
++      const result = await searchWithGROQ(query, lang, forceFresh, true);
+       
+       console.log(`✅ Search completed | Source: ${result._metadata?.source} | Confidence: ${result._metadata?.confidence}% | Verified: ${result._metadata?.verified}`);
+       
+diff --git a/components/EnhancedSearchResults.tsx b/components/EnhancedSearchResults.tsx
+index 6b6a5b8..0a9a18c 100644
+--- a/components/EnhancedSearchResults.tsx
++++ b/components/EnhancedSearchResults.tsx
+@@ -4,7 +4,7 @@
+ import { useState, useEffect } from 'react';
+ import { searchYouTubeHighlights, YouTubeVideo } from '@/services/youtubeService';
+ import { Player, Team } from '@/services/groqService';
+-import { getDataSourceInfo } from '@/services/groqService';
++import { useTranslation } from '@/hooks/useTranslation';
+ 
+ interface EnhancedResultsProps {
+   players: Player[];
+@@ -118,6 +118,22 @@ export default function EnhancedSearchResults({
+   const [expandedPlayer, setExpandedPlayer] = useState<string | null>(null);
+   const [expandedTeam, setExpandedTeam] = useState<string | null>(null);
+   const [mounted, setMounted] = useState(false);
++  const { language } = useTranslation();
++  const tr = (en: string, es: string) => (language === 'es' ? es : en);
++  // Positions come from Wikipedia in English: show them in Spanish on the Spanish site
++  const POS_ES: Record<string, string> = {
++    goalkeeper: 'Portero', defender: 'Defensa', midfielder: 'Centrocampista', forward: 'Delantero',
++    striker: 'Delantero centro', 'centre-forward': 'Delantero centro', 'center forward': 'Delantero centro',
++    winger: 'Extremo', 'left winger': 'Extremo izquierdo', 'right winger': 'Extremo derecho',
++    'centre-back': 'Defensa central', 'center-back': 'Defensa central', 'full-back': 'Lateral',
++    'left-back': 'Lateral izquierdo', 'right-back': 'Lateral derecho', 'attacking midfielder': 'Mediapunta',
++    'defensive midfielder': 'Mediocentro defensivo', 'central midfielder': 'Mediocentro',
++  };
++  const pos = (p?: string) => {
++    if (!p) return '';
++    if (language !== 'es') return p;
++    return p.split(/\s*[\/,]\s*/).map((part) => POS_ES[part.trim().toLowerCase()] || part).join(' / ');
++  };
+   
+   // Handle hydration - only render after mount
+   useEffect(() => {
+@@ -192,7 +208,7 @@ export default function EnhancedSearchResults({
+           setYoutubeVideos(Array.isArray(result.videos) ? result.videos : []);
+         }
+       } catch (error) {
+-        setVideoError('Failed to load videos');
++        setVideoError(tr('Failed to load videos', 'No se pudieron cargar los vídeos'));
+       } finally {
+         setLoadingVideos(false);
+       }
+@@ -432,7 +448,7 @@ export default function EnhancedSearchResults({
+                           ? 'bg-red-100 text-red-700' 
+                           : 'bg-blue-100 text-blue-700'
+                       }`}>
+-                        {isNational ? '🏆 National Team' : '⚽ Football Club'}
++                        {isNational ? tr('🏆 National Team', '🏆 Selección nacional') : tr('⚽ Football Club', '⚽ Club de fútbol')}
+                       </span>
+                       
+                       <span className="px-3 py-1 bg-gray-100 text-gray-700 rounded-full text-sm font-medium">
+@@ -446,7 +462,7 @@ export default function EnhancedSearchResults({
+                       
+                       {team.foundedYear && (
+                         <span className="px-3 py-1 bg-yellow-100 text-yellow-700 rounded-full text-sm font-medium">
+-                          📅 Founded: {team.foundedYear}
++                          📅 {tr('Founded', 'Fundado')}: {team.foundedYear}
+                         </span>
+                       )}
+                     </div>
+@@ -458,7 +474,7 @@ export default function EnhancedSearchResults({
+                           <div className="flex items-center gap-3">
+                             <span className="text-2xl">🏆</span>
+                             <div>
+-                              <span className="text-xs text-gray-600 block">FIFA World Ranking</span>
++                              <span className="text-xs text-gray-600 block">{tr('FIFA World Ranking', 'Ranking FIFA')}</span>
+                               <span className="text-xl font-bold text-red-600">#{fifaRanking}</span>
+                             </div>
+                           </div>
+@@ -487,7 +503,7 @@ export default function EnhancedSearchResults({
+                       >
+                         <div className="flex items-center justify-between text-gray-700 hover:text-blue-600 transition">
+                           <h3 className="text-lg font-semibold flex items-center gap-2">
+-                            <span>📋</span> Team Summary
++                            <span>📋</span> {tr('Team Summary', 'Resumen del equipo')}
+                           </h3>
+                           <span>{isExpanded ? '▲' : '▼'}</span>
+                         </div>
+@@ -496,10 +512,12 @@ export default function EnhancedSearchResults({
+                       {isExpanded && (
+                         <div className="mt-3 bg-gray-50 rounded-lg p-5 border border-gray-200">
+                           <p className="text-gray-700 leading-relaxed">
+-                            {team.name} is a {isNational ? 'national team' : 'football club'} from {team.country || 'their home country'}.
+-                            {team.foundedYear && ` Founded in ${team.foundedYear}.`}
+-                            {` Currently managed by ${managerName}.`}
+-                            {team.stadium && !/^various/i.test(team.stadium) && ` Home matches are played at ${team.stadium}.`}
++                            {language === 'es'
++                              ? `${team.name}: ${isNational ? 'selección nacional' : 'club de fútbol'} de ${team.country || 'su país'}.`
++                              : `${team.name} is a ${isNational ? 'national team' : 'football club'} from ${team.country || 'their home country'}.`}
++                            {team.foundedYear && tr(` Founded in ${team.foundedYear}.`, ` Fundado en ${team.foundedYear}.`)}
++                            {tr(` Currently managed by ${managerName}.`, ` Entrenador actual: ${managerName}.`)}
++                            {team.stadium && !/^various/i.test(team.stadium) && tr(` Home matches are played at ${team.stadium}.`, ` Juega como local en ${team.stadium}.`)}
+                           </p>
+                           {team.summary && (
+                             <p className="text-gray-700 leading-relaxed mt-3">{team.summary}</p>
+@@ -508,7 +526,7 @@ export default function EnhancedSearchResults({
+                           {/* Achievement Summary */}
+                           {Object.values(achievements).flat().length > 0 && (
+                             <div className="mt-4 pt-4 border-t border-gray-200">
+-                              <p className="text-sm font-medium text-gray-600 mb-2">🏆 Major Achievements:</p>
++                              <p className="text-sm font-medium text-gray-600 mb-2">{tr('🏆 Major Achievements:', '🏆 Títulos principales:')}</p>
+                               <div className="flex flex-wrap gap-2">
+                                 {achievements.worldCup?.map((a, i) => (
+                                   <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `FIFA World Cup ${a}` : a}</span>
+@@ -534,13 +552,13 @@ export default function EnhancedSearchResults({
+                 {/* Current squad (from Wikipedia / football-data) */}
+                 {idx === 0 && safePlayers.length > 0 && (
+                   <div className="mt-6 pt-4 border-t border-gray-200">
+-                    <p className="text-sm font-medium text-gray-600 mb-3">👥 Current squad ({safePlayers.length})</p>
++                    <p className="text-sm font-medium text-gray-600 mb-3">👥 {tr('Current squad', 'Plantilla actual')} ({safePlayers.length})</p>
+                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                       {safePlayers.map((p, i) => (
+                         <div key={`${p.name}-${i}`} className="flex items-center justify-between px-3 py-2 bg-gray-50 rounded-lg text-sm">
+                           <span className="font-medium text-gray-800 truncate">{p.name}</span>
+                           <span className="text-xs text-gray-500 ml-2 whitespace-nowrap">
+-                            {p.position}{p.age ? ` · ${p.age}` : ''}
++                            {pos(p.position)}{p.age ? ` · ${p.age}` : ''}
+                           </span>
+                         </div>
+                       ))}
+@@ -561,11 +579,11 @@ export default function EnhancedSearchResults({
+               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
+                 <div>
+                   <h3 className="text-2xl font-bold text-gray-800 flex items-center">
+-                    <span className="mr-3">📺</span> Video Highlights
++                    <span className="mr-3">📺</span> {tr('Video Highlights', 'Vídeos destacados')}
+                   </h3>
+                   {safeYoutubeQuery && (
+                     <p className="text-gray-600 mt-1">
+-                      Search: <span className="font-medium">"{safeYoutubeQuery}"</span>
++                      {tr('Search:', 'Búsqueda:')} <span className="font-medium">"{safeYoutubeQuery}"</span>
+                     </p>
+                   )}
+                 </div>
+@@ -579,7 +597,7 @@ export default function EnhancedSearchResults({
+                 <div className="flex justify-center items-center h-48">
+                   <div className="text-center">
+                     <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
+-                    <p className="mt-4 text-gray-600">Searching for highlights...</p>
++                    <p className="mt-4 text-gray-600">{tr('Searching for highlights...', 'Buscando vídeos...')}</p>
+                   </div>
+                 </div>
+               ) : (
+@@ -609,7 +627,7 @@ export default function EnhancedSearchResults({
+                           </h4>
+                           <div className="flex justify-between items-center text-xs text-gray-500">
+                             <span className="truncate mr-2">{video.channelTitle}</span>
+-                            <span className="flex-shrink-0">▶️ Play</span>
++                            <span className="flex-shrink-0">{tr('▶️ Play', '▶️ Ver')}</span>
+                           </div>
+                         </div>
+                       </a>
+@@ -646,43 +664,43 @@ export default function EnhancedSearchResults({
+                     
+                     <div className="flex flex-wrap items-center gap-2 mb-4">
+                       <span className="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-sm font-medium">
+-                        {enrichedPlayer.position || 'Player'}
++                        {pos(enrichedPlayer.position) || tr('Player', 'Jugador')}
+                       </span>
+                       
+                       <span className="px-3 py-1 bg-gray-100 text-gray-700 rounded-full text-sm font-medium">
+-                        {enrichedPlayer.currentTeam || 'Unknown'}
++                        {enrichedPlayer.currentTeam || tr('Unknown', 'Desconocido')}
+                       </span>
+                       
+                       <span className="px-3 py-1 bg-green-100 text-green-700 rounded-full text-sm font-medium">
+-                        {enrichedPlayer.nationality || 'Unknown'}
++                        {enrichedPlayer.nationality || tr('Unknown', 'Desconocida')}
+                       </span>
+                       
+                       {enrichedPlayer.age && (
+                         <span className="px-3 py-1 bg-purple-100 text-purple-700 rounded-full text-sm font-medium">
+-                          Age: {enrichedPlayer.age}
++                          {tr('Age', 'Edad')}: {enrichedPlayer.age}
+                         </span>
+                       )}
+                       
+                       {/* Preferred Position & Foot */}
+                       {enrichedPlayer.preferredPosition && (
+                         <span className="px-3 py-1 bg-orange-100 text-orange-700 rounded-full text-sm font-medium">
+-                          ⚽ {enrichedPlayer.preferredPosition}
++                          ⚽ {pos(enrichedPlayer.preferredPosition)}
+                         </span>
+                       )}
+                       
+                       {enrichedPlayer.preferredFoot && (
+                         <span className="px-3 py-1 bg-indigo-100 text-indigo-700 rounded-full text-sm font-medium">
+-                          {enrichedPlayer.preferredFoot === 'Left' ? '👈' : enrichedPlayer.preferredFoot === 'Right' ? '👉' : '👐'} {enrichedPlayer.preferredFoot} Foot
++                          {enrichedPlayer.preferredFoot === 'Left' ? '👈' : enrichedPlayer.preferredFoot === 'Right' ? '👉' : '👐'} {language === 'es' ? `Pie ${enrichedPlayer.preferredFoot === 'Left' ? 'izquierdo' : enrichedPlayer.preferredFoot === 'Right' ? 'derecho' : 'ambos'}` : `${enrichedPlayer.preferredFoot} Foot`}
+                         </span>
+                       )}
+                     </div>
+ 
+                     {/* Player Stats Grid */}
+                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
+-                      <StatBox label="Career Goals" value={enrichedPlayer.careerGoals} />
+-                      <StatBox label="Career Assists" value={enrichedPlayer.careerAssists} />
+-                      <StatBox label="Int'l Caps" value={enrichedPlayer.internationalAppearances} />
+-                      <StatBox label="Int'l Goals" value={enrichedPlayer.internationalGoals} />
++                      <StatBox label={tr("Career Goals", "Goles en clubes")} value={enrichedPlayer.careerGoals} />
++                      <StatBox label={tr("Career Assists", "Asistencias")} value={enrichedPlayer.careerAssists} />
++                      <StatBox label={tr("Int'l Caps", "Partidos internacionales")} value={enrichedPlayer.internationalAppearances} />
++                      <StatBox label={tr("Int'l Goals", "Goles internacionales")} value={enrichedPlayer.internationalGoals} />
+                     </div>
+ 
+                     {/* Career Overview (Expandable) */}
+@@ -693,7 +711,7 @@ export default function EnhancedSearchResults({
+                       >
+                         <div className="flex items-center justify-between text-gray-700 hover:text-blue-600 transition">
+                           <h3 className="text-lg font-semibold flex items-center gap-2">
+-                            <span>📋</span> Career Overview
++                            <span>📋</span> {tr('Career Overview', 'Resumen de carrera')}
+                           </h3>
+                           <span>{isExpanded ? '▲' : '▼'}</span>
+                         </div>
+@@ -703,14 +721,14 @@ export default function EnhancedSearchResults({
+                         <div className="mt-3 space-y-4">
+                           {/* Career Summary */}
+                           <div className="bg-gray-50 rounded-lg p-5 border border-gray-200">
+-                            <p className="text-gray-700 leading-relaxed">{enrichedPlayer.careerSummary || 'No career summary available.'}</p>
++                            <p className="text-gray-700 leading-relaxed">{enrichedPlayer.careerSummary || tr('No career summary available.', 'No hay resumen de carrera disponible.')}</p>
+                           </div>
+                           
+                           {/* Career Timeline */}
+                           {enrichedPlayer.careerTimeline && enrichedPlayer.careerTimeline.length > 0 && (
+                             <div className="bg-blue-50 rounded-lg p-5 border border-blue-200">
+                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
+-                                <span>📅</span> Career Timeline
++                                <span>📅</span> {tr('Career Timeline', 'Trayectoria')}
+                               </h4>
+                               <div className="space-y-3">
+                                 {enrichedPlayer.careerTimeline.map((period, i) => (
+@@ -737,23 +755,23 @@ export default function EnhancedSearchResults({
+                           {enrichedPlayer.latestTransfer && (
+                             <div className="bg-purple-50 rounded-lg p-5 border border-purple-200">
+                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
+-                                <span>🔄</span> Latest Transfer
++                                <span>🔄</span> {tr('Latest Transfer', 'Último traspaso')}
+                               </h4>
+                               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                                 <div>
+-                                  <span className="text-xs text-gray-500 block">From</span>
++                                  <span className="text-xs text-gray-500 block">{tr('From', 'De')}</span>
+                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.fromTeam}</span>
+                                 </div>
+                                 <div>
+-                                  <span className="text-xs text-gray-500 block">To</span>
++                                  <span className="text-xs text-gray-500 block">{tr('To', 'A')}</span>
+                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.toTeam}</span>
+                                 </div>
+                                 <div>
+-                                  <span className="text-xs text-gray-500 block">Date</span>
++                                  <span className="text-xs text-gray-500 block">{tr('Date', 'Fecha')}</span>
+                                   <span className="font-medium text-gray-800">{enrichedPlayer.latestTransfer.date}</span>
+                                 </div>
+                                 <div>
+-                                  <span className="text-xs text-gray-500 block">Fee</span>
++                                  <span className="text-xs text-gray-500 block">{tr('Fee', 'Importe')}</span>
+                                   <span className="font-bold text-green-600">{enrichedPlayer.latestTransfer.fee}</span>
+                                 </div>
+                               </div>
+@@ -764,7 +782,7 @@ export default function EnhancedSearchResults({
+                           {enrichedPlayer.majorAchievements && enrichedPlayer.majorAchievements.length > 0 && (
+                             <div className="bg-yellow-50 rounded-lg p-5 border border-yellow-200">
+                               <h4 className="font-semibold text-gray-800 mb-3 flex items-center gap-2">
+-                                <span>🏆</span> Major Achievements
++                                <span>🏆</span> {tr('Major Achievements', 'Títulos principales')}
+                               </h4>
+                               <div className="space-y-2">
+                                 {enrichedPlayer.majorAchievements.map((achievement, i) => (
+@@ -792,7 +810,7 @@ export default function EnhancedSearchResults({
+         <div className="text-center py-16 bg-gradient-to-br from-gray-50 to-blue-50 rounded-2xl border border-gray-200">
+           <h3 className="text-2xl font-medium text-gray-700 mb-3">No player found for "{searchTerm}"</h3>
+           <p className="text-gray-500 max-w-md mx-auto">
+-            Try searching for a different player name.
++            {tr('Try searching for a different player name.', 'Prueba con otro nombre de jugador.')}
+           </p>
+         </div>
+       )}
+@@ -804,11 +822,11 @@ export default function EnhancedSearchResults({
+             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
+               <div>
+                 <h3 className="text-2xl font-bold text-gray-800 flex items-center">
+-                  <span className="mr-3">📺</span> Video Highlights
++                  <span className="mr-3">📺</span> {tr('Video Highlights', 'Vídeos destacados')}
+                 </h3>
+                 {safeYoutubeQuery && (
+                   <p className="text-gray-600 mt-1">
+-                    Search: <span className="font-medium">"{safeYoutubeQuery}"</span>
++                    {tr('Search:', 'Búsqueda:')} <span className="font-medium">"{safeYoutubeQuery}"</span>
+                   </p>
+                 )}
+               </div>
+@@ -822,7 +840,7 @@ export default function EnhancedSearchResults({
+               <div className="flex justify-center items-center h-48">
+                 <div className="text-center">
+                   <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
+-                  <p className="mt-4 text-gray-600">Searching for highlights...</p>
++                  <p className="mt-4 text-gray-600">{tr('Searching for highlights...', 'Buscando vídeos...')}</p>
+                 </div>
+               </div>
+             ) : (
+@@ -852,7 +870,7 @@ export default function EnhancedSearchResults({
+                         </h4>
+                         <div className="flex justify-between items-center text-xs text-gray-500">
+                           <span className="truncate mr-2">{video.channelTitle}</span>
+-                          <span className="flex-shrink-0">▶️ Play</span>
++                          <span className="flex-shrink-0">{tr('▶️ Play', '▶️ Ver')}</span>
+                         </div>
+                       </div>
+                     </a>
+diff --git a/components/MobileNav.tsx b/components/MobileNav.tsx
+index b483327..fcce792 100644
+--- a/components/MobileNav.tsx
++++ b/components/MobileNav.tsx
+@@ -2,17 +2,20 @@
+ 
+ import Link from "next/link";
+ import { usePathname } from "next/navigation";
++import { useTranslation } from "@/hooks/useTranslation";
+ 
+ export default function MobileNav() {
+   const pathname = usePathname();
++  const { language } = useTranslation();
++  const es = language === 'es';
+ 
+   // UPDATED: "Players" changed to "Fantasy & Odds" with appropriate icon
+   const navItems = [
+-    { href: "/", label: "Home", icon: "🏠" },
+-    { href: "/world-cup", label: "World Cup", icon: "🌎" },
+-    { href: "/fantasy-odds", label: "Fantasy & Odds", icon: "🎲" },
+-    { href: "/teams", label: "Teams", icon: "👥" },
+-    { href: "/highlights", label: "Highlights", icon: "🎥" },
++    { href: "/", label: es ? "Inicio" : "Home", icon: "🏠" },
++    { href: "/world-cup", label: es ? "Mundial" : "World Cup", icon: "🌎" },
++    { href: "/fantasy-odds", label: es ? "Fantasía" : "Fantasy & Odds", icon: "🎲" },
++    { href: "/teams", label: es ? "Equipos" : "Teams", icon: "👥" },
++    { href: "/highlights", label: es ? "Destacados" : "Highlights", icon: "🎥" },
+   ];
+ 
+   return (
+diff --git a/components/T.tsx b/components/T.tsx
+new file mode 100644
+index 0000000..aeecda4
+--- /dev/null
++++ b/components/T.tsx
+@@ -0,0 +1,10 @@
++'use client';
++
++// Tiny bilingual text helper for server components (e.g. app/layout.tsx):
++//   <T en="Home" es="Inicio" />
++import { useTranslation } from '@/hooks/useTranslation';
++
++export default function T({ en, es }: { en: string; es: string }) {
++  const { language } = useTranslation();
++  return <>{language === 'es' ? es : en}</>;
++}
+diff --git a/services/groqService.ts b/services/groqService.ts
+index 3f60b9a..48fb2b9 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -126,7 +126,7 @@ interface LookupResult {
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '6' }).toString()}`);
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '7' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+@@ -202,7 +202,7 @@ function meta(extra: Partial<NonNullable<GROQSearchResponse['_metadata']>>): GRO
+ // PLAYER SEARCH
+ // ============================================================================
+ 
+-async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[]): Promise<GROQSearchResponse> {
++async function searchPlayer(query: string, lookup: LookupResult | null, steps: string[], language: string = 'en'): Promise<GROQSearchResponse> {
+   if (lookup?.kind === 'player' && lookup.player) {
+     const player = playerFromLookup(lookup);
+     return {
+@@ -236,7 +236,7 @@ async function searchPlayer(query: string, lookup: LookupResult | null, steps: s
+     players: [],
+     teams: [],
+     youtubeQuery: `${query} highlights ${SEASON_YEAR}`,
+-    error: `Player "${query}" not found.`,
++    error: language === 'es' ? `No se encontró al jugador "${query}".` : `Player "${query}" not found.`,
+     _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
+   };
+ }
+@@ -570,13 +570,13 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+       players: [],
+       teams: [],
+       youtubeQuery: `${query} football`,
+-      error: `No football player or team found for "${query}".`,
++      error: language === 'es' ? `No se encontró ningún jugador o equipo de fútbol para "${query}".` : `No football player or team found for "${query}".`,
+       _metadata: meta({ source: 'Not Found', verificationSteps: steps, originalQuery: query }),
+     };
+   }
+ 
+   const isPlayer = lookup ? lookup.kind === 'player' : mode === 'player';
+-  if (isPlayer) return searchPlayer(query, lookup, steps);
++  if (isPlayer) return searchPlayer(query, lookup, steps, language);
+ 
+   const name = lookup?.name || query;
+   const teamType: 'club' | 'national' = lookup?.kind === 'national' ? 'national' : 'club';
+@@ -634,7 +634,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
+       players: [],
+       teams: [],
+       youtubeQuery: `${query} football`,
+-      error: 'Search is temporarily unavailable. Please try again.',
++      error: language === 'es' ? 'La búsqueda no está disponible en este momento. Inténtalo de nuevo.' : 'Search is temporarily unavailable. Please try again.',
+       _metadata: meta({ source: 'Error', verificationSteps: steps, originalQuery: query }),
+     };
+   }
+@@ -702,7 +702,7 @@ export const searchFootball = async (
+       players: [],
+       teams: [],
+       youtubeQuery: `${query} football`,
+-      error: 'Search failed. Please try again.',
++      error: language === 'es' ? 'La búsqueda falló. Inténtalo de nuevo.' : 'Search failed. Please try again.',
+       _metadata: meta({ source: 'Error' }),
+     };
+   }
+-- 
+2.43.0
+

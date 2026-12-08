@@ -2,17 +2,20 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useTranslation } from "@/hooks/useTranslation";
 
 export default function MobileNav() {
   const pathname = usePathname();
+  const { language } = useTranslation();
+  const es = language === 'es';
 
   // UPDATED: "Players" changed to "Fantasy & Odds" with appropriate icon
   const navItems = [
-    { href: "/", label: "Home", icon: "🏠" },
-    { href: "/world-cup", label: "World Cup", icon: "🌎" },
-    { href: "/fantasy-odds", label: "Fantasy & Odds", icon: "🎲" },
-    { href: "/teams", label: "Teams", icon: "👥" },
-    { href: "/highlights", label: "Highlights", icon: "🎥" },
+    { href: "/", label: es ? "Inicio" : "Home", icon: "🏠" },
+    { href: "/world-cup", label: es ? "Mundial" : "World Cup", icon: "🌎" },
+    { href: "/fantasy-odds", label: es ? "Fantasía" : "Fantasy & Odds", icon: "🎲" },
+    { href: "/teams", label: es ? "Equipos" : "Teams", icon: "👥" },
+    { href: "/highlights", label: es ? "Destacados" : "Highlights", icon: "🎥" },
   ];
 
   return (
