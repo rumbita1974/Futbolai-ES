@@ -150,6 +150,10 @@ export interface WikiFacts {
   title: string;
   text: string; // compact fact sheet for the AI prompt
   hasHonours: boolean;
+  // raw parts, used to build a result without AI if the AI call fails
+  fields: Array<[string, string]>;
+  intro: string;
+  honours: string;
 }
 
 /** Current facts (infobox + intro) for a player/club/national team. */
@@ -174,7 +178,7 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
   }
   text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1000)}`;
   if (honours) text += `\n\nHONOURS SECTION (complete list of titles):\n${honours}`;
-  return { title: resolved, text, hasHonours: !!honours };
+  return { title: resolved, text, hasHonours: !!honours, fields, intro: introText.replace(/\s+/g, ' ').trim(), honours };
 }
 
 export interface WikiSquadPlayer {
@@ -223,4 +227,72 @@ export async function wikiSquad(title: string): Promise<WikiSquadPlayer[]> {
     players.push({ name, position: POS[pos] || pos || 'Unknown', nationality: get('nat') || undefined, age });
   }
   return players;
+}
+
+
+// ---------------------------------------------------------------------------
+// No-AI fallback: turn Wikipedia facts directly into the lookup result shape.
+// Used when the free AI is unavailable or returns something unusable.
+
+function field(f: WikiFacts, re: RegExp): string | undefined {
+  const hit = f.fields.find(([k]) => re.test(k));
+  return hit?.[1];
+}
+
+/** "* La Liga: 2022–23, 2024–25; runner-up: 2023" and "* FIFA World Cup / ** Champions (3): 1978, ..." -> ["La Liga (2022–23, 2024–25)", "FIFA World Cup (1978, ...)"] */
+export function honoursToTitles(honours: string): string[] {
+  const out: string[] = [];
+  let lastComp = '';
+  for (const raw of honours.split('\n')) {
+    const line = raw.trim();
+    const sub = /^\*\*\s*(?:Champions|Winners?)\s*(?:\(\d+\))?\s*:\s*(.+)$/i.exec(line);
+    if (sub && lastComp) { out.push(`${lastComp} (${sub[1].trim()})`); continue; }
+    const item = /^\*\s*([^:*]+?)\s*:\s*(.+)$/.exec(line);
+    if (item) {
+      if (/runner|third|fourth|finalist|nominee|top scorer|player of|team of|award|best/i.test(item[1])) continue;
+      const years = item[2].split(';')[0].trim();
+      if (/^\d/.test(years)) out.push(`${item[1].trim()} (${years})`);
+      continue;
+    }
+    const head = /^\*\s*([^:*]+)$/.exec(line);
+    if (head) lastComp = head[1].trim();
+  }
+  return out.slice(0, 25);
+}
+
+export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): any {
+  const titles = honoursToTitles(f.honours);
+  const summary = f.intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
+  if (kind === 'player') {
+    const timeline: Array<{ team: string; years: string }> = [];
+    for (let i = 1; i <= 15; i++) {
+      const team = field(f, new RegExp(`^clubs${i}$`, 'i'));
+      const years = field(f, new RegExp(`^years${i}$`, 'i'));
+      if (team && years && !/(\bII\b|\bB$|reserves|youth|U-?\d\d)/i.test(team)) timeline.push({ team: team.replace(/^→\s*/, ''), years });
+    }
+    const birth = field(f, /^birth_date$/i);
+    return {
+      kind: 'player', name: field(f, /^name$/i) || f.title, country, confidence: 70,
+      player: {
+        position: field(f, /^position$/i) || 'Unknown',
+        currentTeam: field(f, /^current_?club$/i) || 'Unknown',
+        nationality: country || '',
+        birthDate: birth && /^\d{4}-\d{1,2}-\d{1,2}$/.test(birth) ? birth : undefined,
+        careerSummary: summary,
+        majorAchievements: titles,
+        careerTimeline: timeline,
+      },
+    };
+  }
+  const wc = titles.find((t) => /^FIFA World Cup\b/i.test(t));
+  return {
+    kind, name: field(f, /^name$/i) || f.title, country, confidence: 70,
+    team: {
+      coach: field(f, /^(coach|manager|head_?coach)$/i) || 'Information not available',
+      stadium: field(f, /^(ground|home stadium|stadium)$/i),
+      summary,
+      worldCup: wc ? (wc.match(/\d{4}/g) || []) : [],
+      international: titles.filter((t) => t !== wc),
+    },
+  };
 }

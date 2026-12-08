@@ -1,0 +1,222 @@
+From adf40318a0f059ef02bec5146b16a84dad53c725 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 20:06:49 +0100
+Subject: [PATCH] Fallback to Wikipedia-only results when the AI fails; last
+ Spanish leftovers
+
+- Live test: 'Argentina' (English) failed on both free models (answer likely cut
+  off at 1200 tokens) and the page showed an empty team card.
+  Extraction limit raised to 2000 tokens; if the AI still fails but Wikipedia
+  facts were found, the result is built directly from Wikipedia (coach, club,
+  intro, titles from the Honours section, career) - searches keep working even
+  if the free AI is down or out of quota.
+- Spanish: 'Undisclosed'/'Free' transfer fees, World Cup chips and the 'Brazil'
+  example button now in Spanish.
+- Cache version v8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019TFAtgs8uXwS6VdUCF3Kaj
+---
+ app/api/ai/route.ts                  | 14 ++++--
+ app/page.tsx                         |  4 +-
+ components/EnhancedSearchResults.tsx |  4 +-
+ lib/wiki.ts                          | 74 +++++++++++++++++++++++++++-
+ services/groqService.ts              |  2 +-
+ 5 files changed, 88 insertions(+), 10 deletions(-)
+
+diff --git a/app/api/ai/route.ts b/app/api/ai/route.ts
+index f8f4dca..9f95909 100644
+--- a/app/api/ai/route.ts
++++ b/app/api/ai/route.ts
+@@ -16,7 +16,7 @@
+ 
+ import { NextRequest, NextResponse } from 'next/server';
+ import { llmJSON } from '@/lib/llm';
+-import { wikiFacts, wikiSquad } from '@/lib/wiki';
++import { wikiFacts, wikiSquad, lookupFromWiki } from '@/lib/wiki';
+ 
+ export const runtime = 'nodejs';
+ // Room for 2 AI calls + Wikipedia + one rate-limit wait (Vercel Hobby allows up to 60 s)
+@@ -25,7 +25,7 @@ export const maxDuration = 45;
+ const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
+ const MEMORY_TTL = 24 * 60 * 60 * 1000;
+ const MEMORY_MAX = 500;
+-const PROMPT_VERSION = 'v7'; // bump to invalidate cached answers after prompt changes
++const PROMPT_VERSION = 'v8'; // bump to invalidate cached answers after prompt changes
+ const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
+ 
+ const memory = new Map<string, { data: unknown; ts: number }>();
+@@ -202,9 +202,15 @@ export async function GET(req: NextRequest) {
+         toolName: 'football_entity',
+         toolDescription: 'Return the football entity and its key data.',
+         schema: LOOKUP_SCHEMA,
+-        maxTokens: 1200,
++        maxTokens: 2000,
+       });
+-      if (!res.data) return res;
++      if (!res.data) {
++        // AI failed (free limit, cut-off or invalid answer): build the result from Wikipedia alone
++        if (facts) {
++          return { data: { ...lookupFromWiki(facts, id.data.kind, id.data.country), _grounded: true, _wikiTitle: facts.title, _fallback: true } };
++        }
++        return res;
++      }
+       return {
+         data: { ...res.data, kind: res.data.kind || id.data.kind, _grounded: !!facts, _wikiTitle: facts?.title },
+       };
+diff --git a/app/page.tsx b/app/page.tsx
+index f6d1882..fc25218 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -66,7 +66,7 @@ export default function HomePage() {
+   };
+ 
+   // Cache management
+-  const CACHE_PREFIX = 'fai_v7_'; // bump when search logic changes; old cached entries are ignored
++  const CACHE_PREFIX = 'fai_v8_'; // bump when search logic changes; old cached entries are ignored
+   const cacheKeyFor = (query: string, team: boolean) =>
+     `${CACHE_PREFIX}${query.trim().toLowerCase()}_${team ? 'team' : 'player'}_${currentLanguage()}`;
+ 
+@@ -378,7 +378,7 @@ export default function HomePage() {
+                   onClick={() => handleExampleSearch(term)}
+                   className="px-3 py-2 text-sm bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition"
+                 >
+-                  {emoji} {term}
++                  {emoji} {language === 'es' && term === 'Brazil' ? 'Brasil' : term}
+                 </button>
+               ))}
+             </div>
+diff --git a/components/EnhancedSearchResults.tsx b/components/EnhancedSearchResults.tsx
+index 0a9a18c..70e6609 100644
+--- a/components/EnhancedSearchResults.tsx
++++ b/components/EnhancedSearchResults.tsx
+@@ -529,7 +529,7 @@ export default function EnhancedSearchResults({
+                               <p className="text-sm font-medium text-gray-600 mb-2">{tr('🏆 Major Achievements:', '🏆 Títulos principales:')}</p>
+                               <div className="flex flex-wrap gap-2">
+                                 {achievements.worldCup?.map((a, i) => (
+-                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `FIFA World Cup ${a}` : a}</span>
++                                  <span key={i} className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs">🌍 {/^\d{4}$/.test(String(a).trim()) ? `${tr('FIFA World Cup', 'Copa Mundial de la FIFA')} ${a}` : a}</span>
+                                 ))}
+                                 {achievements.international?.map((a, i) => (
+                                   <span key={i} className="px-2 py-1 bg-purple-100 text-purple-700 rounded text-xs">🌎 {a}</span>
+@@ -772,7 +772,7 @@ export default function EnhancedSearchResults({
+                                 </div>
+                                 <div>
+                                   <span className="text-xs text-gray-500 block">{tr('Fee', 'Importe')}</span>
+-                                  <span className="font-bold text-green-600">{enrichedPlayer.latestTransfer.fee}</span>
++                                  <span className="font-bold text-green-600">{language === 'es' && /^(undisclosed|free( transfer)?)$/i.test(String(enrichedPlayer.latestTransfer.fee).trim()) ? (/^undisclosed$/i.test(String(enrichedPlayer.latestTransfer.fee).trim()) ? 'No revelado' : 'Libre') : enrichedPlayer.latestTransfer.fee}</span>
+                                 </div>
+                               </div>
+                             </div>
+diff --git a/lib/wiki.ts b/lib/wiki.ts
+index 051c689..67ca8f5 100644
+--- a/lib/wiki.ts
++++ b/lib/wiki.ts
+@@ -150,6 +150,10 @@ export interface WikiFacts {
+   title: string;
+   text: string; // compact fact sheet for the AI prompt
+   hasHonours: boolean;
++  // raw parts, used to build a result without AI if the AI call fails
++  fields: Array<[string, string]>;
++  intro: string;
++  honours: string;
+ }
+ 
+ /** Current facts (infobox + intro) for a player/club/national team. */
+@@ -174,7 +178,7 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
+   }
+   text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1000)}`;
+   if (honours) text += `\n\nHONOURS SECTION (complete list of titles):\n${honours}`;
+-  return { title: resolved, text, hasHonours: !!honours };
++  return { title: resolved, text, hasHonours: !!honours, fields, intro: introText.replace(/\s+/g, ' ').trim(), honours };
+ }
+ 
+ export interface WikiSquadPlayer {
+@@ -224,3 +228,71 @@ export async function wikiSquad(title: string): Promise<WikiSquadPlayer[]> {
+   }
+   return players;
+ }
++
++
++// ---------------------------------------------------------------------------
++// No-AI fallback: turn Wikipedia facts directly into the lookup result shape.
++// Used when the free AI is unavailable or returns something unusable.
++
++function field(f: WikiFacts, re: RegExp): string | undefined {
++  const hit = f.fields.find(([k]) => re.test(k));
++  return hit?.[1];
++}
++
++/** "* La Liga: 2022–23, 2024–25; runner-up: 2023" and "* FIFA World Cup / ** Champions (3): 1978, ..." -> ["La Liga (2022–23, 2024–25)", "FIFA World Cup (1978, ...)"] */
++export function honoursToTitles(honours: string): string[] {
++  const out: string[] = [];
++  let lastComp = '';
++  for (const raw of honours.split('\n')) {
++    const line = raw.trim();
++    const sub = /^\*\*\s*(?:Champions|Winners?)\s*(?:\(\d+\))?\s*:\s*(.+)$/i.exec(line);
++    if (sub && lastComp) { out.push(`${lastComp} (${sub[1].trim()})`); continue; }
++    const item = /^\*\s*([^:*]+?)\s*:\s*(.+)$/.exec(line);
++    if (item) {
++      if (/runner|third|fourth|finalist|nominee|top scorer|player of|team of|award|best/i.test(item[1])) continue;
++      const years = item[2].split(';')[0].trim();
++      if (/^\d/.test(years)) out.push(`${item[1].trim()} (${years})`);
++      continue;
++    }
++    const head = /^\*\s*([^:*]+)$/.exec(line);
++    if (head) lastComp = head[1].trim();
++  }
++  return out.slice(0, 25);
++}
++
++export function lookupFromWiki(f: WikiFacts, kind: string, country?: string): any {
++  const titles = honoursToTitles(f.honours);
++  const summary = f.intro.split(/(?<=\.)\s+/).slice(0, 3).join(' ');
++  if (kind === 'player') {
++    const timeline: Array<{ team: string; years: string }> = [];
++    for (let i = 1; i <= 15; i++) {
++      const team = field(f, new RegExp(`^clubs${i}$`, 'i'));
++      const years = field(f, new RegExp(`^years${i}$`, 'i'));
++      if (team && years && !/(\bII\b|\bB$|reserves|youth|U-?\d\d)/i.test(team)) timeline.push({ team: team.replace(/^→\s*/, ''), years });
++    }
++    const birth = field(f, /^birth_date$/i);
++    return {
++      kind: 'player', name: field(f, /^name$/i) || f.title, country, confidence: 70,
++      player: {
++        position: field(f, /^position$/i) || 'Unknown',
++        currentTeam: field(f, /^current_?club$/i) || 'Unknown',
++        nationality: country || '',
++        birthDate: birth && /^\d{4}-\d{1,2}-\d{1,2}$/.test(birth) ? birth : undefined,
++        careerSummary: summary,
++        majorAchievements: titles,
++        careerTimeline: timeline,
++      },
++    };
++  }
++  const wc = titles.find((t) => /^FIFA World Cup\b/i.test(t));
++  return {
++    kind, name: field(f, /^name$/i) || f.title, country, confidence: 70,
++    team: {
++      coach: field(f, /^(coach|manager|head_?coach)$/i) || 'Information not available',
++      stadium: field(f, /^(ground|home stadium|stadium)$/i),
++      summary,
++      worldCup: wc ? (wc.match(/\d{4}/g) || []) : [],
++      international: titles.filter((t) => t !== wc),
++    },
++  };
++}
+diff --git a/services/groqService.ts b/services/groqService.ts
+index 48fb2b9..e9960c8 100644
+--- a/services/groqService.ts
++++ b/services/groqService.ts
+@@ -126,7 +126,7 @@ interface LookupResult {
+ async function callAI<T>(params: Record<string, string>): Promise<T | null> {
+   try {
+     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
+-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '7' }).toString()}`);
++    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '8' }).toString()}`);
+     if (!res.ok) {
+       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
+       return null;
+-- 
+2.43.0
+
