@@ -104,9 +104,52 @@ async function resolveTitle(title: string, fallbackSearch: string): Promise<stri
   return hit?.title || null;
 }
 
+// Plain-text "Honours" section: the authoritative, current list of titles won.
+async function wikiHonours(title: string): Promise<string> {
+  const sections = await wiki(`action=parse&prop=sections&page=${encodeURIComponent(title)}`);
+  const sec = (sections?.parse?.sections || []).find((x: any) =>
+    /^honou?rs$/i.test(String(x.line).replace(/<[^>]+>/g, '').trim())
+  );
+  if (!sec) return '';
+  const page = await wiki(`action=parse&prop=wikitext&section=${sec.index}&page=${encodeURIComponent(title)}`);
+  let w: string = page?.parse?.wikitext || '';
+  // flatten wikitables: drop attributes and markup, keep cell text
+  w = w
+    .replace(/^\s*\{\|.*$/gm, '')
+    .replace(/^\s*\|\}.*$/gm, '')
+    .replace(/^\s*\|-.*$/gm, '')
+    .replace(/^\s*\|\+.*$/gm, '')
+    .replace(/(?:style|class|scope|rowspan|colspan|align|width)\s*=\s*"[^"]*"\s*;?\s*\|?/gi, '')
+    .replace(/\[\[(?:File|Image):[^\]]*\]\]/gi, '')
+    .replace(/^thumb\|.*$/gim, '');
+  const text = cleanWikitext(w.replace(/\n/g, ' ⏎ '))
+    .replace(/\s*⏎\s*/g, '\n')
+    .replace(/^[!|]\s*/gm, '')
+    .replace(/\s*(\|\||!!)\s*/g, ' | ')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/^=+\s*Honou?rs\s*=+\n?/i, '')
+    .replace(/^[\]\[|\s]+$/gm, '') // leftovers of image captions
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+  // Individual awards are not titles and are long: drop them
+  const cut = text.search(/^(=+\s*)?(Individual|Awards|Orders|Records)\b/im);
+  const titles = cut > 0 ? text.slice(0, cut) : text;
+  // Shorten very long season lists (clubs with 30+ league titles) but keep the count
+  const compact = titles
+    .split('\n')
+    .map((line) => {
+      const items = line.split(/,\s*/);
+      if (items.length <= 8) return line;
+      return `${items.slice(0, 2).join(', ')}, … , ${items.slice(-3).join(', ')} [${items.length} in total]`;
+    })
+    .join('\n');
+  return compact.slice(0, 2600);
+}
+
 export interface WikiFacts {
   title: string;
   text: string; // compact fact sheet for the AI prompt
+  hasHonours: boolean;
 }
 
 /** Current facts (infobox + intro) for a player/club/national team. */
@@ -114,9 +157,10 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
   const resolved = await resolveTitle(title, searchHint);
   if (!resolved) return null;
 
-  const [lead, intro] = await Promise.all([
+  const [lead, intro, honours] = await Promise.all([
     wiki(`action=parse&prop=wikitext&section=0&page=${encodeURIComponent(resolved)}`),
-    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1500&titles=${encodeURIComponent(resolved)}`),
+    wiki(`action=query&prop=extracts&exintro=1&explaintext=1&exchars=1200&titles=${encodeURIComponent(resolved)}`),
+    wikiHonours(resolved),
   ]);
 
   const fields = infobox(lead?.parse?.wikitext || '');
@@ -128,8 +172,9 @@ export async function wikiFacts(title: string, searchHint: string): Promise<Wiki
     if (text.length > 2200) break;
     text += `${k}: ${v}\n`;
   }
-  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1400)}`;
-  return { title: resolved, text };
+  text += `\nIntro: ${introText.replace(/\s+/g, ' ').slice(0, 1000)}`;
+  if (honours) text += `\n\nHONOURS SECTION (complete list of titles):\n${honours}`;
+  return { title: resolved, text, hasHonours: !!honours };
 }
 
 export interface WikiSquadPlayer {

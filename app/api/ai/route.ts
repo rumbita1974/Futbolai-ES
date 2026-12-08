@@ -23,7 +23,7 @@ export const runtime = 'nodejs';
 const CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'; // 1 day fresh, 7 days stale
 const MEMORY_TTL = 24 * 60 * 60 * 1000;
 const MEMORY_MAX = 500;
-const PROMPT_VERSION = 'v3'; // bump to invalidate cached answers after prompt changes
+const PROMPT_VERSION = 'v5'; // bump to invalidate cached answers after prompt changes
 const RATE_LIMIT_PER_MIN = 10; // uncached AI calls per IP per minute (per instance)
 
 const memory = new Map<string, { data: unknown; ts: number }>();
@@ -110,30 +110,15 @@ const LOOKUP_SCHEMA = {
         stadium: str,
         foundedYear: num,
         summary: { ...str, description: '2-3 sentences' },
-        worldCup: { ...strList, description: 'World Cup titles with years (national teams)' },
-        continental: strList,
-        domestic: strList,
-        international: strList,
+        worldCup: { ...strList, description: 'National teams only: one year per World Cup won, e.g. ["2010", "2026"]' },
+        continental: { ...strList, description: 'e.g. "UEFA European Championship (1964, 2008, 2012, 2024)", "UEFA Champions League (15)"' },
+        domestic: { ...strList, description: 'e.g. "La Liga (36)", "Copa del Rey (20)"' },
+        international: { ...strList, description: 'Worldwide club titles e.g. "FIFA Club World Cup (5)", or other global titles' },
       },
       required: ['coach', 'summary'],
     },
   },
   required: ['kind', 'name', 'confidence'],
-};
-
-const SQUAD_SCHEMA = {
-  type: 'object',
-  properties: {
-    players: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: { name: str, position: str, nationality: str, age: num },
-        required: ['name', 'position'],
-      },
-    },
-  },
-  required: ['players'],
 };
 
 const IDENTIFY_SCHEMA = {
@@ -197,7 +182,9 @@ export async function GET(req: NextRequest) {
             ? ` CURRENT FACTS FROM WIKIPEDIA are given below. They are up to date and OVERRIDE your own memory ` +
               `(your training data is old): current club, coach, titles and years must come from them. ` +
               `Infobox lines like "years5: 2024– / clubs5: Real Madrid" give the career; "World cup best: Champions (2010, 2026)" gives title years. ` +
-              `List only trophies actually won (never runner-up places as titles). If the facts do not mention something, omit it.`
+              `TITLES: take every trophy ONLY from the HONOURS SECTION when it is present; copy its years exactly; ` +
+              `never list runner-up, third place or individual nominations as titles, and never add titles that are not in it. ` +
+              `preferredFoot: "Unknown" unless the facts state it. If the facts do not mention something, omit it.`
             : ` No reference facts were found: only state things you are sure are still true, omit the rest.`) +
           ` Fill "player" only for players and "team" only for clubs/national teams.`,
         user:
@@ -221,16 +208,9 @@ export async function GET(req: NextRequest) {
     run = async () => {
       // Squad tables on Wikipedia are current and need no AI at all
       const wikiPlayers = await wikiSquad(team);
-      if (wikiPlayers.length >= 11) return { data: { players: wikiPlayers, source: 'Wikipedia' } };
-      const res = await llmJSON<any>({
-        system: BASE_RULES(lang) + ' Return only real players. Omit anyone you are unsure about.',
-        user: `Current squad of ${team} (${type}): up to 23 players.`,
-        toolName: 'squad',
-        toolDescription: 'Return the current squad.',
-        schema: SQUAD_SCHEMA,
-        maxTokens: 2000,
-      });
-      return res.data ? { data: { ...res.data, source: 'AI' } } : res;
+      // No AI fallback: the free models invent squads (retired or non-existent players).
+      // Better to show no squad than a wrong one.
+      return { data: { players: wikiPlayers.length >= 11 ? wikiPlayers : [], source: 'Wikipedia' } };
     };
   } else {
     return NextResponse.json({ error: 'Unknown task' }, { status: 400 });

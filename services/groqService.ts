@@ -126,7 +126,7 @@ interface LookupResult {
 async function callAI<T>(params: Record<string, string>): Promise<T | null> {
   try {
     // v= changes the URL whenever the server logic changes, so the CDN never serves old answers
-    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '3' }).toString()}`);
+    const res = await fetch(`/api/ai?${new URLSearchParams({ ...params, v: '5' }).toString()}`);
     if (!res.ok) {
       console.warn(`[AI] /api/ai ${params.task} -> ${res.status}`);
       return null;
@@ -609,7 +609,8 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
     }
     if (result.players.length === 0) {
       steps.push('📚 Squad from Wikipedia...');
-      result.players = await generateAISquad(t.name, t.type, language);
+      // Use the Wikipedia article title: "Argentina" is the country's article, not the team's
+      result.players = await generateAISquad(lookup?._wikiTitle || t.name, t.type, language);
     }
     return {
       players: result.players,
@@ -653,7 +654,7 @@ async function searchEntity(query: string, mode: 'player' | 'team', language: st
     _verified: !!lookup._grounded,
     _confidence: lookup.confidence,
   };
-  const aiPlayers = await generateAISquad(name, teamType, language);
+  const aiPlayers = await generateAISquad(lookup._wikiTitle || name, teamType, language);
 
   return {
     players: aiPlayers,
