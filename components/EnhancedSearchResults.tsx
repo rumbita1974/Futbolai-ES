@@ -141,45 +141,17 @@ export default function EnhancedSearchResults({
     const teamName = team.name;
     const teamNameLower = teamName.toLowerCase();
     
-    // PRIORITY 1: Check players array from TheSportsDB
-    if (safePlayers.length > 0) {
-      // Look for someone explicitly marked as manager/coach
-      const managerFromPlayers = safePlayers.find(p => {
-        const position = p.position?.toLowerCase() || '';
-        const name = p.name?.toLowerCase() || '';
-        
-        // Check position
-        if (position.includes('manager') || position.includes('coach') || position.includes('trainer')) {
-          // Check if they belong to this team
-          const playerTeam = p.currentTeam?.toLowerCase() || '';
-          return playerTeam.includes(teamNameLower) || teamNameLower.includes(playerTeam);
-        }
-        
-        // Check for known manager names
-        const managerNames = [
-          'ancelotti', 'guardiola', 'klopp', 'arteta', 'emery', 'mourinho',
-          'simeone', 'deschamps', 'southgate', 'flick', 'tuchel', 'nagelsmann',
-          'xavi', 'inzaghi', 'spalletti', 'scaloni', 'arbeloa', 'ten hag',
-          'enrique', 'rodgers', 'conte', 'allegri', 'pochettino', 'zidane',
-          'kompany', 'alonso', 'motta', 'conceição', 'maresca', 'slot',
-          'postecoglou', 'howe', 'valverde', 'alguacil', 'corberán', 'pimienta',
-          'rose', 'baroni', 'ranieri', 'hütter', 'sage', 'dorival', 'battista'
-        ];
-        
-        return managerNames.some(manager => name.includes(manager)) &&
-               (p.currentTeam?.toLowerCase().includes(teamNameLower) || teamNameLower.includes(p.currentTeam?.toLowerCase() || ''));
-      });
-      
-      if (managerFromPlayers) {
-        return managerFromPlayers.name;
-      }
-    }
-    
-    // PRIORITY 2: Check team.currentCoach from football-data
-    if (team.currentCoach && team.currentCoach !== 'Unknown' && team.currentCoach !== '') {
+    // PRIORITY 1: coach supplied with the team (Wikipedia-backed lookup / football-data)
+    if (team.currentCoach && !/^(unknown|information not available)$/i.test(team.currentCoach.trim())) {
       return team.currentCoach;
     }
-    
+
+    // PRIORITY 2: someone in the squad explicitly listed as manager/coach.
+    // (The old rule also matched any PLAYER whose name contained a manager's surname,
+    //  e.g. forward Giuliano Simeone was shown as Argentina's coach. Removed.)
+    const coachInSquad = safePlayers.find((p) => /manager|coach|trainer/i.test(p.position || ''));
+    if (coachInSquad) return coachInSquad.name;
+
     // PRIORITY 3: Check Wikipedia/GROQ data in _metadata
     if (_metadata?.managers && _metadata.managers[teamName]) {
       return _metadata.managers[teamName];
